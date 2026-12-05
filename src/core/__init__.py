@@ -1,0 +1,1 @@
+"""Çekirdek modüller: konfigürasyon, loglama, zaman ve özel hatalar."""

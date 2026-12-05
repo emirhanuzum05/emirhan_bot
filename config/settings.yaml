@@ -1,0 +1,200 @@
+
+# app:
+#   name: "QuantSignalBot"
+#   environment: "development"
+#   # Çift güvenlik kilidi: hem burada hem .env içinde false olmadan canlı emir açılmaz
+#   dry_run: true
+#   # Tüm iç işlemler UTC'dir; burası yalnızca ekranda/Telegram'da gösterim içindir
+#   display_timezone: "Europe/Istanbul"
+#   log_level: "INFO"
+#   log_dir: "logs"
+#   data_dir: "data"
+#   # Mum kapanışından sonra borsanın veriyi kesinleştirmesi için bekleme tamponu (saniye)
+#   candle_close_buffer_seconds: 3
+
+# timeframes:
+#   macro:
+#     - "1d"
+#     - "4h"
+#   setup: "1h"
+#   entry: "15m"
+
+# risk:
+#   # İşlem başına hesabın riske edilecek sabit yüzdesi
+#   risk_per_trade_pct: 1.0
+#   # Günlük maksimum kayıp yüzdesi (aşılırsa bot yeni sinyal/emir üretmez)
+#   daily_max_loss_pct: 3.0
+#   # Aynı anda açık olabilecek maksimum pozisyon sayısı
+#   max_open_positions: 3
+#   # Minimum Risk/Ödül oranı (1:1.5)
+#   min_risk_reward_ratio: 1.5
+#   # Tek pozisyona ayrılacak maksimum izole teminat oranı (%33 -> 3 pozisyon <= %99)
+#   max_margin_per_trade_pct: 33.0
+#   # Muhafazakâr bakım teminatı oranı (Binance USD-M 1. kademe için ~%0.4-%0.5)
+#   maintenance_margin_rate: 0.005
+#   # Likidasyon mesafesi en az stop mesafesinin bu katı olmalıdır
+#   liquidation_safety_multiplier: 2.0
+#   # Likidasyon fiyatı stop-loss'tan en az bu kadar (%) daha uzakta olmalıdır
+#   min_liquidation_buffer_pct: 2.0
+#   # Yüksek korelasyonlu kripto grubu (aynı yönde tek büyük pozisyon sayılır)
+#   correlated_crypto_group:
+#     - "BTC"
+#     - "ETH"
+#     - "SOL"
+#   max_same_direction_correlated: 1
+#   # Kritik ekonomik verilerden önce ve sonra işlem kilidi (dakika)
+#   news_lock_minutes_before: 30
+#   news_lock_minutes_after: 30
+
+# news:
+#   # Haber ve takvim önbellek süresi (dakika)
+#   cache_ttl_minutes: 20
+#   # Gemini analizinde geriye dönük bakılacak haber penceresi (saat)
+#   lookback_hours: 12
+#   # Gemini sentiment ve veto filtresi modeli
+#   gemini_model: "gemini-2.5-flash"
+#   gemini_timeout_seconds: 15.0
+#   # Gemini'nin HIGH_RISK_SHOCK / güçlü karşıt sentiment için veto güven eşiği (0.0 - 1.0)
+#   veto_confidence_threshold: 0.75
+#   # Her Çarşamba 10:30 New York saati EIA ham petrol stok kilidini otomatik üret
+#   enable_auto_eia_schedule: true
+#   # Ücretsiz haftalık ekonomik takvim beslemesi (FairEconomy)
+#   enable_public_calendar_feed: true
+#   # API anahtarı yoksa ücretsiz RSS yedek haber akışını kullan
+#   enable_rss_fallback: true
+
+# telegram:
+#   # Faz 8 Aşama A: Yalnızca onaylı sinyal bildirimi ve güvenli komut yanıtları
+#   enabled: true
+#   # Telegram sunucusundan yeni komut bekleme süresi (long-polling, saniye)
+#   polling_timeout_seconds: 5
+#   # Mesaj kartında gösterilecek maksimum gerekçe maddesi sayısı
+#   max_reasons_per_message: 6
+#   # Hata/risk vetosu bildirimleri varsayılan kapalı (yalnızca onaylı sinyaller gönderilir)
+#   notify_on_risk_veto: false
+
+# paper_trading:
+#   # Sanal portföy başlangıç sermayesi (USD)
+#   initial_equity_usd: 1000.0
+#   # Kademeli TP kapanış oranları (toplam 1.00)
+#   tp1_close_ratio: 0.40
+#   tp2_close_ratio: 0.30
+#   tp3_close_ratio: 0.30
+#   # TP1 vurulduktan sonra kalan kısmın stopunu giriş fiyatına (breakeven) çek
+#   move_sl_to_breakeven_after_tp1: true
+#   # 192 adet 15m mumu = 48 saat maksimum pozisyon taşıma süresi (0 = sınırsız)
+#   max_holding_bars_15m: 192
+#   # Simülasyon maliyetleri (Faz 6 ile birebir uyumlu)
+#   taker_fee_rate: 0.0005
+#   maker_fee_rate: 0.0002
+#   slippage_bps: 3.0
+
+# monitoring:
+#   # Günlük performans özetinin Telegram'a gönderileceği UTC saati (00:05 UTC = 03:05 TR)
+#   daily_summary_hour_utc: 0
+#   daily_summary_minute_utc: 5
+#   # Son kapanmış 15m mumu bu dakikadan eskiyse veri akışı bayat uyarısı verir
+#   stale_data_max_minutes: 45
+#   # Haftalık ekonomik takvim beslemesi önbellek süresi (dakika -> HTTP 429 önlemi)
+#   calendar_cache_ttl_minutes: 60
+#   # Veri kesintisi veya kritik döngü hatalarında Telegram watchdog uyarısı gönder
+#   enable_watchdog_alerts: true
+
+# safety:
+#   require_stop_loss: true
+#   # Bu dosya oluşturulduğunda bot acil durdurma (kill switch) moduna geçer
+#   kill_switch_file: "data/KILL_SWITCH"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+app:
+  name: "QuantSignalBot"
+  environment: "development"
+  # Çift güvenlik kilidi: hem burada hem .env içinde false olmadan canlı emir açılmaz
+  dry_run: true
+  display_timezone: "Europe/Istanbul"
+  log_level: "INFO"
+  log_dir: "logs"
+  data_dir: "data"
+  candle_close_buffer_seconds: 3
+
+timeframes:
+  macro:
+    - "1d"
+    - "4h"
+  setup: "1h"
+  entry: "15m"
+
+risk:
+  risk_per_trade_pct: 1.0
+  daily_max_loss_pct: 3.0
+  max_open_positions: 3
+  min_risk_reward_ratio: 1.5
+  max_margin_per_trade_pct: 33.0
+  maintenance_margin_rate: 0.005
+  liquidation_safety_multiplier: 2.0
+  min_liquidation_buffer_pct: 2.0
+  correlated_crypto_group:
+    - "BTC"
+    - "ETH"
+    - "SOL"
+  max_same_direction_correlated: 1
+  news_lock_minutes_before: 30
+  news_lock_minutes_after: 30
+
+news:
+  cache_ttl_minutes: 20
+  lookback_hours: 12
+  gemini_model: "gemini-2.5-flash"
+  gemini_timeout_seconds: 15.0
+  veto_confidence_threshold: 0.75
+  enable_auto_eia_schedule: true
+  enable_public_calendar_feed: true
+  enable_rss_fallback: true
+
+telegram:
+  enabled: true
+  polling_timeout_seconds: 5
+  max_reasons_per_message: 6
+  notify_on_risk_veto: false
+
+paper_trading:
+  initial_equity_usd: 1000.0
+  # H1b yürütme senkronizasyonu: Geri çekilme Limit (Maker) + TP2 -> TP1 Kâr Kilidi
+  entry_order_type: "limit"
+  limit_expiry_bars_15m: 4
+  tp1_close_ratio: 0.40
+  tp2_close_ratio: 0.30
+  tp3_close_ratio: 0.30
+  move_sl_to_breakeven_after_tp1: true
+  move_sl_to_tp1_after_tp2: true
+  max_holding_bars_15m: 192
+  taker_fee_rate: 0.0005
+  maker_fee_rate: 0.0002
+  slippage_bps: 3.0
+
+monitoring:
+  daily_summary_hour_utc: 0
+  daily_summary_minute_utc: 5
+  stale_data_max_minutes: 45
+  calendar_cache_ttl_minutes: 60
+  enable_watchdog_alerts: true
+
+safety:
+  require_stop_loss: true
+  kill_switch_file: "data/KILL_SWITCH"

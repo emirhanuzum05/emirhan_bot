@@ -1,0 +1,1 @@
+"""Haber akışı, ekonomik takvim ve Gemini sentiment/veto katmanı."""

@@ -1,0 +1,11 @@
+[project]
+name = "trading-bot"
+version = "0.1.0"
+description = "Kripto ve emtia icin risk yonetimi merkezli coklu zaman dilimli analiz ve sinyal botu"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+# pytest calisirken proje kokunu Python yoluna ekler (Windows ve Linux'ta sorunsuz import)
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-v"

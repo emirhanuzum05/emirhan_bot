@@ -1,0 +1,190 @@
+# # ============================================================
+# # VARLIK PROFİLLERİ
+# # Tüm 5 sembol 2026-12-01 tarihinde Binance USD-M Futures
+# # exchangeInfo üzerinden doğrulanmıştır.
+# # ============================================================
+# assets:
+#   BTC:
+#     symbol: "BTCUSDT"
+#     asset_class: "crypto"
+#     enabled: true
+#     symbol_verified: true
+#     max_leverage: 5
+#     max_spread_pct: 0.05
+#     gap_tolerance_minutes: 15
+#     uses_derivatives_data: true
+#     min_score_override: null
+#     sl_atr_mult_override: null
+#     macro_sensitive_events:
+#       - "FOMC"
+#       - "CPI"
+#       - "NFP"
+#     notes: "PERPETUAL | Doğrulandı (en eski 1d: 2019-09-08). BTC/ETH/SOL korelasyon grubunda."
+
+#   ETH:
+#     symbol: "ETHUSDT"
+#     asset_class: "crypto"
+#     enabled: true
+#     symbol_verified: true
+#     max_leverage: 5
+#     max_spread_pct: 0.06
+#     gap_tolerance_minutes: 15
+#     uses_derivatives_data: true
+#     min_score_override: null
+#     sl_atr_mult_override: null
+#     macro_sensitive_events:
+#       - "FOMC"
+#       - "CPI"
+#       - "NFP"
+#     notes: "PERPETUAL | Doğrulandı (en eski 1d: 2019-11-27). BTC/ETH/SOL korelasyon grubunda."
+
+#   SOL:
+#     symbol: "SOLUSDT"
+#     asset_class: "crypto"
+#     enabled: false
+#     symbol_verified: true
+#     max_leverage: 3
+#     max_spread_pct: 0.08
+#     gap_tolerance_minutes: 15
+#     uses_derivatives_data: true
+#     min_score_override: null
+#     sl_atr_mult_override: null
+#     macro_sensitive_events:
+#       - "FOMC"
+#       - "CPI"
+#       - "NFP"
+#     notes: "PERPETUAL | Faz 6 backtest bulgusu sonrası pasife alındı (enabled: false)."
+
+#   GOLD:
+#     symbol: "XAUUSDT"
+#     asset_class: "commodity"
+#     enabled: true
+#     symbol_verified: true
+#     max_leverage: 5
+#     max_spread_pct: 0.10
+#     gap_tolerance_minutes: 3000
+#     uses_derivatives_data: false
+#     min_score_override: null
+#     sl_atr_mult_override: null
+#     macro_sensitive_events:
+#       - "FOMC"
+#       - "CPI"
+#       - "NFP"
+#       - "FED_RATE"
+#     notes: "TRADIFI_PERPETUAL | Doğrulandı (en eski 1d: 2025-12-11). Binance'te 7/24 mum üretir."
+
+#   BRENT:
+#     symbol: "BZUSDT"
+#     asset_class: "commodity"
+#     enabled: false
+#     symbol_verified: true
+#     max_leverage: 3
+#     max_spread_pct: 0.12
+#     gap_tolerance_minutes: 3000
+#     uses_derivatives_data: false
+#     min_score_override: 72.0
+#     sl_atr_mult_override: 2.0
+#     macro_sensitive_events:
+#       - "EIA_CRUDE"
+#       - "OPEC"
+#       - "FOMC"
+#     notes: "TRADIFI_PERPETUAL | 1 yıllık backtestte (PF 0.87) zayıf kaldığı için pasife alındı."
+
+
+
+
+
+
+
+
+# ============================================================
+# VARLIK PROFİLLERİ — H1b ÜRETİM PORTFÖYÜ (5 VARLIK)
+# Tüm 5 sembol Binance USD-M Futures exchangeInfo üzerinden doğrulanmıştır.
+# ============================================================
+assets:
+  BTC:
+    symbol: "BTCUSDT"
+    asset_class: "crypto"
+    enabled: true
+    symbol_verified: true
+    max_leverage: 5
+    max_spread_pct: 0.05
+    gap_tolerance_minutes: 15
+    uses_derivatives_data: true
+    min_score_override: null
+    sl_atr_mult_override: null
+    macro_sensitive_events:
+      - "FOMC"
+      - "CPI"
+      - "NFP"
+    notes: "PERPETUAL | Doğrulandı. BTC/ETH/SOL korelasyon grubunda."
+
+  ETH:
+    symbol: "ETHUSDT"
+    asset_class: "crypto"
+    enabled: true
+    symbol_verified: true
+    max_leverage: 5
+    max_spread_pct: 0.06
+    gap_tolerance_minutes: 15
+    uses_derivatives_data: true
+    min_score_override: null
+    sl_atr_mult_override: null
+    macro_sensitive_events:
+      - "FOMC"
+      - "CPI"
+      - "NFP"
+    notes: "PERPETUAL | Doğrulandı. H1b 1Y doğrulamasında en yüksek kâr katkısı (PF 2.85)."
+
+  SOL:
+    symbol: "SOLUSDT"
+    asset_class: "crypto"
+    enabled: true
+    symbol_verified: true
+    max_leverage: 3
+    max_spread_pct: 0.08
+    gap_tolerance_minutes: 15
+    uses_derivatives_data: true
+    min_score_override: null
+    sl_atr_mult_override: null
+    macro_sensitive_events:
+      - "FOMC"
+      - "CPI"
+      - "NFP"
+    notes: "PERPETUAL | H1b (Limit + 1d EMA200) doğrulamasında pozitif (PF 1.19, +$28.63)."
+
+  GOLD:
+    symbol: "XAUUSDT"
+    asset_class: "commodity"
+    enabled: true
+    symbol_verified: true
+    max_leverage: 5
+    max_spread_pct: 0.10
+    gap_tolerance_minutes: 3000
+    uses_derivatives_data: false
+    min_score_override: null
+    sl_atr_mult_override: 2.10
+    min_stop_pct_override: 1.20
+    macro_sensitive_events:
+      - "FOMC"
+      - "CPI"
+      - "NFP"
+      - "FED_RATE"
+    notes: "TRADIFI_PERPETUAL | B2b Maliyet Kalkanı kilitli (%1.20 min stop, 2.1x ATR stop)."
+
+  BRENT:
+    symbol: "BZUSDT"
+    asset_class: "commodity"
+    enabled: true
+    symbol_verified: true
+    max_leverage: 3
+    max_spread_pct: 0.12
+    gap_tolerance_minutes: 3000
+    uses_derivatives_data: false
+    min_score_override: 72.0
+    sl_atr_mult_override: 2.0
+    macro_sensitive_events:
+      - "EIA_CRUDE"
+      - "OPEC"
+      - "FOMC"
+    notes: "TRADIFI_PERPETUAL | H1b (Limit + 1d EMA200) doğrulamasında pozitif (PF 1.23, +$31.79)."

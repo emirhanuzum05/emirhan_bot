@@ -1,0 +1,1 @@
+"""Paper trading yürütme, piyasa veri senkronizasyonu ve canlı 15m çalışma döngüsü."""

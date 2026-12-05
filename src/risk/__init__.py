@@ -1,0 +1,1 @@
+"""Risk yönetimi katmanı: boyutlandırma, kaldıraç, limitler, korelasyon ve haber kilidi."""

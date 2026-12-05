@@ -1,0 +1,1 @@
+"""Komut satırı doğrulama ve veri indirme betikleri."""

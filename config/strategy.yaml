@@ -1,0 +1,325 @@
+
+
+
+
+# # # Skor bileşenlerinin ağırlıkları (toplamı tam 1.00 olmalıdır)
+# # weights:
+# #   trend: 0.30
+# #   momentum: 0.20
+# #   structure: 0.20
+# #   volume_derivatives: 0.15
+# #   volatility: 0.15
+
+# # thresholds:
+# #   min_signal_score: 70.0
+# #   strong_signal_score: 80.0
+# #   allow_counter_trend: false
+# #   # 1h ve 4h trend rejimleri zorunlu (yatay piyasada / yaz testeresinde giriş yasak)
+# #   require_1h_trend_regime: true
+# #   require_4h_trend_regime: true
+# #   # Sadece 1d + 4h + 1h + 15m tam uyumlu (FULL_ALIGN) kurulumlara izin ver
+# #   require_full_alignment: true
+
+# # cooldown:
+# #   same_direction_minutes: 60
+# #   signal_validity_minutes: 45
+
+# # indicators:
+# #   ema_periods:
+# #     - 20
+# #     - 50
+# #     - 200
+# #   adx_period: 14
+# #   supertrend_period: 10
+# #   supertrend_multiplier: 3.0
+# #   rsi_period: 14
+# #   macd_fast: 12
+# #   macd_slow: 26
+# #   macd_signal: 9
+# #   stoch_rsi_period: 14
+# #   atr_period: 14
+# #   bollinger_period: 20
+# #   bollinger_std: 2.0
+# #   volume_ma_period: 20
+
+# # structure:
+# #   swing_left: 3
+# #   swing_right: 3
+# #   sr_lookback_bars: 150
+# #   sr_cluster_atr_mult: 0.75
+# #   sr_zone_padding_atr_mult: 0.25
+# #   max_zones_per_side: 5
+
+# # regime:
+# #   adx_trend_threshold: 22.0
+# #   vol_lookback_bars: 100
+# #   vol_min_periods: 20
+# #   high_vol_atr_ratio: 2.0
+# #   high_vol_bb_ratio: 2.0
+# #   squeeze_bb_ratio: 0.65
+
+# # levels:
+# #   entry_zone_atr_mult: 0.15
+# #   # Daha nefes alan yapısal stop -> pozisyon başı komisyon/risk oranını düşürür
+# #   sl_atr_mult: 1.70
+# #   min_sl_atr_mult: 1.15
+# #   max_sl_atr_mult: 2.80
+# #   swing_sl_buffer_atr_mult: 0.25
+# #   min_stop_pct: 0.75
+# #   # Daha geniş trend taşıma hedefleri (yüksek Payoff oranı)
+# #   tp1_rr: 2.00
+# #   tp2_rr: 3.20
+# #   tp3_rr: 4.50
+# #   min_sr_clearance_rr: 0.85
+# #   block_commodity_weekend_signals: true
+
+# # # ============================================================
+# # # BEYİN #2: GÜN İÇİ SCALP / ORTALAMAYA DÖNÜŞ MOTORU
+# # # 1 yıllık backtestte negatif beklenti ürettiği için kapalı tutulur.
+# # # ============================================================
+# # scalp:
+# #   enabled: false
+# #   allowed_assets:
+# #     - "ETH"
+# #     - "BRENT"
+# #   risk_per_trade_pct: 0.5
+# #   min_signal_score: 70.0
+# #   min_intraday_move_pct: 2.2
+# #   min_vwap_atr_stretch: 1.8
+# #   rsi_oversold: 27.0
+# #   rsi_overbought: 73.0
+# #   min_rel_volume: 1.75
+# #   min_wick_ratio: 0.35
+# #   wick_sl_buffer_atr_mult: 0.25
+# #   min_sl_atr_mult: 0.6
+# #   max_sl_atr_mult: 4.0
+# #   tp1_rr: 1.35
+# #   tp2_rr: 2.10
+# #   tp3_rr: 2.90
+# #   max_holding_bars_15m: 24
+# #   cooldown_minutes: 90
+# #   validity_minutes: 20
+
+
+
+
+
+
+
+# # Skor bileşenlerinin ağırlıkları (toplamı tam 1.00 olmalıdır)
+# weights:
+#   trend: 0.30
+#   momentum: 0.20
+#   structure: 0.20
+#   volume_derivatives: 0.15
+#   volatility: 0.15
+
+# thresholds:
+#   min_signal_score: 70.0
+#   strong_signal_score: 80.0
+#   allow_counter_trend: false
+#   # 1h ve 4h trend rejimleri zorunlu (yatay piyasada / yaz testeresinde giriş yasak)
+#   require_1h_trend_regime: true
+#   require_4h_trend_regime: true
+#   # Sadece 1d + 4h + 1h + 15m tam uyumlu (FULL_ALIGN) kurulumlara izin ver
+#   require_full_alignment: true
+
+# cooldown:
+#   same_direction_minutes: 60
+#   signal_validity_minutes: 60
+
+# indicators:
+#   ema_periods:
+#     - 20
+#     - 50
+#     - 200
+#   adx_period: 14
+#   supertrend_period: 10
+#   supertrend_multiplier: 3.0
+#   rsi_period: 14
+#   macd_fast: 12
+#   macd_slow: 26
+#   macd_signal: 9
+#   stoch_rsi_period: 14
+#   atr_period: 14
+#   bollinger_period: 20
+#   bollinger_std: 2.0
+#   volume_ma_period: 20
+
+# structure:
+#   swing_left: 3
+#   swing_right: 3
+#   sr_lookback_bars: 150
+#   sr_cluster_atr_mult: 0.75
+#   sr_zone_padding_atr_mult: 0.25
+#   max_zones_per_side: 5
+
+# regime:
+#   adx_trend_threshold: 22.0
+#   vol_lookback_bars: 100
+#   vol_min_periods: 20
+#   high_vol_atr_ratio: 2.0
+#   high_vol_bb_ratio: 2.0
+#   squeeze_bb_ratio: 0.65
+
+# levels:
+#   # Geri çekilme (Pullback) Limit Maker giriş ayarları
+#   entry_order_type: "limit"
+#   limit_expiry_bars_15m: 4
+#   entry_zone_atr_mult: 0.35
+#   # Tepeden/dipten kovalama engeli (No-Chase)
+#   max_ema20_stretch_atr_1h: 1.25
+#   max_entry_rsi_long: 70.0
+#   min_entry_rsi_short: 30.0
+#   # Daha nefes alan yapısal stop -> pozisyon başı komisyon/risk oranını düşürür
+#   sl_atr_mult: 1.70
+#   min_sl_atr_mult: 1.15
+#   max_sl_atr_mult: 2.80
+#   swing_sl_buffer_atr_mult: 0.25
+#   min_stop_pct: 0.75
+#   # Erken başabaş (1.60R) + TP2 sonrası TP1 kâr kilidi
+#   tp1_rr: 1.60
+#   tp2_rr: 2.60
+#   tp3_rr: 3.80
+#   move_sl_to_tp1_after_tp2: true
+#   min_sr_clearance_rr: 0.85
+#   block_commodity_weekend_signals: true
+
+# # ============================================================
+# # BEYİN #2: GÜN İÇİ SCALP / ORTALAMAYA DÖNÜŞ MOTORU
+# # Ana motor oturduktan sonra BRENT için Limit Maker ile ayrı test edilecek.
+# # ============================================================
+# scalp:
+#   enabled: false
+#   allowed_assets:
+#     - "ETH"
+#     - "BRENT"
+#   risk_per_trade_pct: 0.5
+#   min_signal_score: 70.0
+#   min_intraday_move_pct: 2.2
+#   min_vwap_atr_stretch: 1.8
+#   rsi_oversold: 27.0
+#   rsi_overbought: 73.0
+#   min_rel_volume: 1.75
+#   min_wick_ratio: 0.35
+#   wick_sl_buffer_atr_mult: 0.25
+#   min_sl_atr_mult: 0.6
+#   max_sl_atr_mult: 4.0
+#   tp1_rr: 1.35
+#   tp2_rr: 2.10
+#   tp3_rr: 2.90
+#   max_holding_bars_15m: 24
+#   cooldown_minutes: 90
+#   validity_minutes: 20
+
+
+
+
+
+
+# Skor bileşenlerinin ağırlıkları (toplamı tam 1.00 olmalıdır)
+weights:
+  trend: 0.30
+  momentum: 0.20
+  structure: 0.20
+  volume_derivatives: 0.15
+  volatility: 0.15
+
+thresholds:
+  min_signal_score: 70.0
+  strong_signal_score: 80.0
+  allow_counter_trend: false
+  # 1h ve 4h trend rejimleri zorunlu (yatay piyasada / yaz testeresinde giriş yasak)
+  require_1h_trend_regime: true
+  require_4h_trend_regime: true
+  # Sadece 1d + 4h + 1h + 15m tam uyumlu (FULL_ALIGN) kurulumlara izin ver
+  require_full_alignment: true
+  # H1b kanıtlanmış simetrik günlük makro trend kalkanı (LONG > 1d EMA200, SHORT < 1d EMA200)
+  macro_ema200_filter: "1d"
+
+cooldown:
+  same_direction_minutes: 60
+  signal_validity_minutes: 60
+
+indicators:
+  ema_periods:
+    - 20
+    - 50
+    - 200
+  adx_period: 14
+  supertrend_period: 10
+  supertrend_multiplier: 3.0
+  rsi_period: 14
+  macd_fast: 12
+  macd_slow: 26
+  macd_signal: 9
+  stoch_rsi_period: 14
+  atr_period: 14
+  bollinger_period: 20
+  bollinger_std: 2.0
+  volume_ma_period: 20
+
+structure:
+  swing_left: 3
+  swing_right: 3
+  sr_lookback_bars: 150
+  sr_cluster_atr_mult: 0.75
+  sr_zone_padding_atr_mult: 0.25
+  max_zones_per_side: 5
+
+regime:
+  adx_trend_threshold: 22.0
+  vol_lookback_bars: 100
+  vol_min_periods: 20
+  high_vol_atr_ratio: 2.0
+  high_vol_bb_ratio: 2.0
+  squeeze_bb_ratio: 0.65
+
+levels:
+  # Geri çekilme (Pullback) Limit Maker giriş ayarları
+  entry_order_type: "limit"
+  limit_expiry_bars_15m: 4
+  entry_zone_atr_mult: 0.35
+  # Tepeden/dipten kovalama engeli (No-Chase)
+  max_ema20_stretch_atr_1h: 1.25
+  max_entry_rsi_long: 70.0
+  min_entry_rsi_short: 30.0
+  # Daha nefes alan yapısal stop -> pozisyon başı komisyon/risk oranını düşürür
+  sl_atr_mult: 1.70
+  min_sl_atr_mult: 1.15
+  max_sl_atr_mult: 2.80
+  swing_sl_buffer_atr_mult: 0.25
+  min_stop_pct: 0.75
+  # Erken başabaş (1.60R) + TP2 sonrası TP1 kâr kilidi
+  tp1_rr: 1.60
+  tp2_rr: 2.60
+  tp3_rr: 3.80
+  move_sl_to_tp1_after_tp2: true
+  min_sr_clearance_rr: 0.85
+  block_commodity_weekend_signals: true
+
+# ============================================================
+# BEYİN #2: GÜN İÇİ SCALP / ORTALAMAYA DÖNÜŞ MOTORU (Pasif)
+# ============================================================
+scalp:
+  enabled: false
+  allowed_assets:
+    - "ETH"
+    - "BRENT"
+  risk_per_trade_pct: 0.5
+  min_signal_score: 70.0
+  min_intraday_move_pct: 2.2
+  min_vwap_atr_stretch: 1.8
+  rsi_oversold: 27.0
+  rsi_overbought: 73.0
+  min_rel_volume: 1.75
+  min_wick_ratio: 0.35
+  wick_sl_buffer_atr_mult: 0.25
+  min_sl_atr_mult: 0.6
+  max_sl_atr_mult: 4.0
+  tp1_rr: 1.35
+  tp2_rr: 2.10
+  tp3_rr: 2.90
+  max_holding_bars_15m: 24
+  cooldown_minutes: 90
+  validity_minutes: 20

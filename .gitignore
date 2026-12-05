@@ -1,0 +1,31 @@
+﻿# Ortam değişkenleri ve gizli anahtarlar (ASLA YÜKLENMEZ)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python sanal ortamı ve önbellek
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Veritabanları, canlı durum, raporlar ve loglar
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.sqlite*
+data/KILL_SWITCH
+data/reports/
+logs/
+*.log
+
+# IDE ve OS kalıntıları
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

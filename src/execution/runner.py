@@ -1,0 +1,1372 @@
+
+# """15 dakikalık canlı analiz, paper trading yürütme, watchdog ve Telegram döngüsü.
+
+# Güvenlik mimarisi:
+# 1. Çift kilitli DRY_RUN kontrolü: PaperTradingRunner gerçek borsa emri GÖNDERMEZ.
+# 2. KILL_SWITCH dosyası veya Telegram /kill aktifse yeni işlem açılmaz.
+# 3. Aynı 15m mumu için ne ikinci paper pozisyon açılır ne ikinci Telegram mesajı atılır.
+# 4. BotWatchdog veri kesintilerini izler, bağlantı dönüşünde bilgi verir ve günlük özet atar.
+# """
+
+# from __future__ import annotations
+
+# import html
+# import time
+# from dataclasses import dataclass
+# from datetime import datetime, timedelta
+# from pathlib import Path
+
+# import pandas as pd
+# from loguru import logger
+
+# from src.core.config import AppConfig
+# from src.core.time_utils import ensure_utc, format_for_display, utc_now
+# from src.data.storage import MarketDataStorage
+# from src.execution.market_sync import LiveMarketSyncer, REQUIRED_TIMEFRAMES
+# from src.execution.paper_broker import PaperBroker
+# from src.execution.store import PaperTradingStore
+# from src.monitoring.watchdog import BotWatchdog
+# from src.news.cache import NewsCacheStorage
+# from src.news.calendar import EconomicCalendarProvider
+# from src.news.news_fetcher import NewsFetcher
+# from src.news.sentiment_gemini import GeminiNewsAnalyzer, build_external_veto_reasons
+# from src.risk.limits import is_kill_switch_active
+# from src.risk.manager import RiskManager
+# from src.risk.models import SymbolTradingRules
+# from src.strategy.mtf import get_latest_closed_row_pos
+# from src.strategy.signal_engine import SignalEngine, prepare_timeframe_frame
+# from src.telegram.client import TelegramClient, TelegramError
+# from src.telegram.commands import TelegramCommandRouter
+# from src.telegram.formatter import format_signal_message, format_trade_closed_message
+# from src.telegram.store import TelegramStateStore
+
+# DEFAULT_SYMBOL_RULES: dict[str, SymbolTradingRules] = {
+#     "BTC": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=50.0, tick_size=0.1),
+#     "ETH": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=20.0, tick_size=0.01),
+#     "SOL": SymbolTradingRules(step_size=0.01, min_qty=0.01, min_notional=5.0, tick_size=0.01),
+#     "GOLD": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=5.0, tick_size=0.01),
+#     "BRENT": SymbolTradingRules(step_size=0.01, min_qty=0.01, min_notional=5.0, tick_size=0.01),
+# }
+
+
+# @dataclass(frozen=True)
+# class CycleSummary:
+#     """Tek bir 15m analiz & paper trading döngüsünün sonuç özeti."""
+
+#     run_at_utc: datetime
+#     kill_switch_active: bool
+#     closed_positions_count: int
+#     opened_positions_count: int
+#     signals_sent_count: int
+#     evaluated_assets: list[str]
+#     daily_summary_sent: bool = False
+#     stale_warnings_count: int = 0
+
+
+# def compute_next_15m_run_utc(now_utc: datetime, buffer_seconds: int = 3) -> datetime:
+#     """Bir sonraki 15 dakikalık mum kapanış + tampon anını (UTC) hesaplar."""
+#     cur = ensure_utc(now_utc)
+#     next_quarter_min = ((cur.minute // 15) + 1) * 15
+#     base = cur.replace(minute=0, second=0, microsecond=0)
+#     target = base + timedelta(minutes=next_quarter_min, seconds=max(1, buffer_seconds))
+#     if target <= cur:
+#         target += timedelta(minutes=15)
+#     return target
+
+
+# class PaperTradingRunner:
+#     """Veri güncelleme, haber/Gemini, sinyal, risk, paper broker, watchdog ve Telegram yöneticisi."""
+
+#     def __init__(
+#         self,
+#         config: AppConfig,
+#         project_root: Path,
+#         sync_market_data: bool = True,
+#         refresh_news: bool = True,
+#         telegram_client: TelegramClient | None = None,
+#         symbol_rules: dict[str, SymbolTradingRules] | None = None,
+#     ) -> None:
+#         if not config.is_dry_run:
+#             raise RuntimeError(
+#                 "GÜVENLİK ENGELİ: PaperTradingRunner yalnızca DRY_RUN=true modunda çalışır!"
+#             )
+
+#         self.config = config
+#         self.project_root = Path(project_root)
+#         self.sync_market_data = sync_market_data
+#         self.refresh_news = refresh_news
+#         self.symbol_rules = DEFAULT_SYMBOL_RULES if symbol_rules is None else symbol_rules
+
+#         self._network_offline: bool = False
+#         self._last_scan_at: datetime | None = None
+#         self._last_scan_decisions: dict[str, str] = {}
+
+#         data_dir = self.project_root / config.settings.app.data_dir
+#         data_dir.mkdir(parents=True, exist_ok=True)
+
+#         self.market_db_path = data_dir / "market_data.db"
+#         self.kill_switch_path = self.project_root / config.settings.safety.kill_switch_file
+
+#         self.market_storage = MarketDataStorage(db_path=self.market_db_path)
+#         self.market_syncer = LiveMarketSyncer(
+#             config=config,
+#             storage=self.market_storage,
+#             db_path=self.market_db_path,
+#         )
+
+#         self.paper_store = PaperTradingStore(
+#             db_path=data_dir / "paper_trading.db",
+#             initial_equity_usd=config.settings.paper_trading.initial_equity_usd,
+#         )
+#         self.paper_broker = PaperBroker(
+#             store=self.paper_store,
+#             cfg=config.settings.paper_trading,
+#         )
+
+#         self.news_cache = NewsCacheStorage(db_path=data_dir / "news_cache.db")
+#         self.calendar_provider = EconomicCalendarProvider(
+#             enable_auto_eia=config.settings.news.enable_auto_eia_schedule,
+#             enable_public_feed=config.settings.news.enable_public_calendar_feed,
+#             manual_events_path=data_dir / "macro_events.json",
+#             cache_path=data_dir / "calendar_cache.json",
+#             cache_ttl_minutes=config.settings.monitoring.calendar_cache_ttl_minutes,
+#         )
+#         self.news_fetcher = NewsFetcher(
+#             cache=self.news_cache,
+#             finnhub_api_key=(
+#                 config.env.finnhub_api_key.get_secret_value()
+#                 if config.env.finnhub_api_key
+#                 else None
+#             ),
+#             cryptopanic_api_key=(
+#                 config.env.cryptopanic_api_key.get_secret_value()
+#                 if config.env.cryptopanic_api_key
+#                 else None
+#             ),
+#             enable_rss_fallback=config.settings.news.enable_rss_fallback,
+#         )
+#         self.gemini_analyzer = GeminiNewsAnalyzer(
+#             api_key=(
+#                 config.env.gemini_api_key.get_secret_value()
+#                 if config.env.gemini_api_key
+#                 else None
+#             ),
+#             cache=self.news_cache,
+#             model_name=config.settings.news.gemini_model,
+#             cache_ttl_minutes=config.settings.news.cache_ttl_minutes,
+#             veto_confidence_threshold=config.settings.news.veto_confidence_threshold,
+#             timeout_seconds=config.settings.news.gemini_timeout_seconds,
+#         )
+
+#         self.signal_engine = SignalEngine(
+#             strategy_cfg=config.strategy,
+#             risk_cfg=config.settings.risk,
+#         )
+#         self.risk_manager = RiskManager(
+#             risk_cfg=config.settings.risk,
+#             safety_cfg=config.settings.safety,
+#             kill_switch_path=self.kill_switch_path,
+#         )
+
+#         self.telegram_store = TelegramStateStore(db_path=data_dir / "telegram_state.db")
+#         self.watchdog = BotWatchdog(
+#             store=self.telegram_store,
+#             cfg=config.settings.monitoring,
+#             display_timezone=config.settings.app.display_timezone,
+#         )
+
+#         if telegram_client is not None:
+#             self.telegram_client = telegram_client
+#         else:
+#             tok = (
+#                 config.env.telegram_bot_token.get_secret_value()
+#                 if config.env.telegram_bot_token
+#                 else ""
+#             )
+#             self.telegram_client = TelegramClient(
+#                 bot_token=tok,
+#                 default_chat_id=config.env.telegram_chat_id or "",
+#             )
+
+#         self.command_router = TelegramCommandRouter(
+#             config=config,
+#             client=self.telegram_client,
+#             store=self.telegram_store,
+#             kill_switch_path=self.kill_switch_path,
+#             portfolio_provider=lambda: self.paper_broker.get_portfolio_state(),
+#             events_provider=lambda: self.calendar_provider.get_upcoming_and_recent_events(),
+#             positions_provider=lambda: self.paper_store.get_open_positions(),
+#             paper_report_provider=lambda: self.paper_broker.get_performance_summary(),
+#             latest_scan_provider=lambda: (self._last_scan_at, dict(self._last_scan_decisions)),
+#         )
+
+#     def _can_send_telegram(self) -> bool:
+#         return (
+#             self.config.settings.telegram.enabled
+#             and self.telegram_client.is_configured
+#         )
+
+#     def _safe_send_telegram(self, html_text: str) -> int | None:
+#         if not self._can_send_telegram():
+#             return None
+#         try:
+#             return self.telegram_client.send_message(text=html_text)
+#         except TelegramError as exc:
+#             logger.warning("Telegram mesajı gönderilemedi: {}", exc)
+#             return None
+
+#     def poll_telegram_commands(self, timeout_seconds: int = 1) -> int:
+#         """Bekleyen Telegram komutlarını güvenli biçimde işler."""
+#         if not self._can_send_telegram():
+#             return 0
+#         try:
+#             return self.command_router.poll_once(timeout_seconds=timeout_seconds)
+#         except TelegramError as exc:
+#             logger.warning("Telegram komut kontrolü hatası: {}", exc)
+#             return 0
+
+#     def _run_watchdog_and_daily_report(
+#         self,
+#         ref_utc: datetime,
+#         latest_15m_map: dict[str, pd.DataFrame],
+#         kill_switch_active: bool,
+#     ) -> tuple[bool, int]:
+#         """Veri tazeliğini kontrol eder ve zamanı geldiyse günlük UTC özetini gönderir."""
+#         stale_warnings = self.watchdog.check_data_freshness(
+#             latest_15m_by_asset=latest_15m_map,
+#             profiles=self.config.assets.assets,
+#             now_utc=ref_utc,
+#         )
+#         for warn in stale_warnings:
+#             logger.warning("WATCHDOG VERİ UYARISI | {}", warn)
+
+#         daily_sent = False
+#         if self.watchdog.should_send_daily_summary(ref_utc):
+#             perf = self.paper_broker.get_performance_summary(now_utc=ref_utc)
+#             enabled_assets = [
+#                 name for name, prof in self.config.assets.assets.items() if prof.enabled
+#             ]
+#             summary_html = self.watchdog.build_daily_summary_html(
+#                 now_utc=ref_utc,
+#                 perf_summary=perf,
+#                 enabled_assets=enabled_assets,
+#                 kill_switch_active=kill_switch_active,
+#                 stale_warnings=stale_warnings,
+#             )
+#             self._safe_send_telegram(summary_html)
+#             self.watchdog.mark_daily_summary_sent(ref_utc)
+#             daily_sent = True
+#             logger.info("Günlük otomatik UTC performans özeti gönderildi/kaydedildi.")
+
+#         return daily_sent, len(stale_warnings)
+
+#     def run_once(self, now_utc: datetime | None = None) -> CycleSummary:
+#         """Tek bir 15 dakikalık analiz + paper pozisyon + watchdog + bildirim turunu yürütür."""
+#         ref_utc = utc_now() if now_utc is None else ensure_utc(now_utc)
+#         display_tz = self.config.settings.app.display_timezone
+
+#         # 1. Önce Telegram komutlarını kontrol et (/kill gelmiş olabilir)
+#         self.poll_telegram_commands(timeout_seconds=1)
+
+#         # 2. Piyasa verilerini güncelle ve bağlantı kesintisi/geri dönüşünü izle
+#         if self.sync_market_data:
+#             sync_counts = self.market_syncer.sync_all_enabled(now_utc=ref_utc)
+#             logger.info("Piyasa verisi güncellendi: {}", sync_counts)
+#             total_synced = sum(sync_counts.values())
+#             if sync_counts and total_synced == 0:
+#                 if not self._network_offline:
+#                     logger.warning(
+#                         "Borsa veri akışına erişilemedi (internet kesintisi); bağlantı gelince Telegram'a bilgi verilecek."
+#                     )
+#                 self._network_offline = True
+#             elif total_synced > 0 and self._network_offline:
+#                 self._network_offline = False
+#                 self._safe_send_telegram(
+#                     "🌐 <b>QuantSignalBot — Bağlantı Yeniden Sağlandı</b>\n"
+#                     "Borsa veri akışı normale döndü, 15m analiz döngüsü kesintisiz devam ediyor."
+#                 )
+
+#         # 3. Aktif varlıkların 4 zaman dilimli verilerini hazırla
+#         frames_by_asset: dict[str, dict[str, pd.DataFrame]] = {}
+#         latest_15m_map: dict[str, pd.DataFrame] = {}
+
+#         for asset_name, profile in self.config.assets.assets.items():
+#             if not profile.enabled:
+#                 continue
+
+#             symbol = profile.symbol.upper()
+#             funding_df = (
+#                 self.market_storage.load_funding_rates(symbol)
+#                 if profile.uses_derivatives_data
+#                 else None
+#             )
+#             deriv_df = (
+#                 self.market_storage.load_derivatives_metrics(symbol, period="1h")
+#                 if profile.uses_derivatives_data
+#                 else None
+#             )
+
+#             frames: dict[str, pd.DataFrame] = {}
+#             missing_tf = False
+#             for tf in REQUIRED_TIMEFRAMES:
+#                 raw = self.market_storage.load_ohlcv(symbol, tf)
+#                 if raw.empty:
+#                     logger.warning("{} ({}) için {} verisi boş, atlanıyor.", asset_name, symbol, tf)
+#                     missing_tf = True
+#                     break
+#                 frames[tf] = prepare_timeframe_frame(
+#                     ohlcv_df=raw,
+#                     strategy_cfg=self.config.strategy,
+#                     funding_df=funding_df if tf == "1h" else None,
+#                     derivatives_df=deriv_df if tf == "1h" else None,
+#                     include_derivatives=(tf == "1h" and profile.uses_derivatives_data),
+#                 )
+
+#             if missing_tf:
+#                 continue
+
+#             frames_by_asset[asset_name] = frames
+#             latest_15m_map[asset_name] = frames["15m"]
+
+#         # 4. Açık paper pozisyonları yeni kapanan 15m mumlarıyla güncelle (SL/TP kontrolü)
+#         closed_trades = self.paper_broker.update_open_positions(
+#             latest_15m_by_asset=latest_15m_map,
+#             now_utc=ref_utc,
+#         )
+#         if closed_trades:
+#             acct = self.paper_store.get_account(now_utc=ref_utc)
+#             for tr in closed_trades:
+#                 logger.info(
+#                     "PAPER KAPANIŞ | {} {} ({}) | Net: ${:+.2f} ({:+.2f}R) | Yeni Sermaye: ${:.2f}",
+#                     tr.asset,
+#                     tr.direction.value,
+#                     tr.exit_reason,
+#                     tr.net_pnl_usd,
+#                     tr.r_multiple,
+#                     acct.realized_equity_usd,
+#                 )
+#                 msg_html = format_trade_closed_message(
+#                     trade=tr,
+#                     new_equity_usd=acct.realized_equity_usd,
+#                     display_timezone=display_tz,
+#                 )
+#                 self._safe_send_telegram(msg_html)
+
+#         # 5. Watchdog veri kontrolü ve günlük UTC rapor kontrolü
+#         ks_active, ks_reason = is_kill_switch_active(self.kill_switch_path)
+#         daily_sent, stale_count = self._run_watchdog_and_daily_report(
+#             ref_utc=ref_utc,
+#             latest_15m_map=latest_15m_map,
+#             kill_switch_active=ks_active,
+#         )
+
+#         # 6. Kill Switch kontrolü — aktifse yeni sinyal/pozisyon açmadan çık
+#         if ks_active:
+#             logger.warning("Kill Switch aktif -> yeni işlem taraması atlandı ({})", ks_reason)
+#             self._last_scan_at = ref_utc
+#             self._last_scan_decisions = {
+#                 a: "KILL_SWITCH AKTİF (Tarama durduruldu)" for a in frames_by_asset
+#             }
+#             return CycleSummary(
+#                 run_at_utc=ref_utc,
+#                 kill_switch_active=True,
+#                 closed_positions_count=len(closed_trades),
+#                 opened_positions_count=0,
+#                 signals_sent_count=0,
+#                 evaluated_assets=list(frames_by_asset.keys()),
+#                 daily_summary_sent=daily_sent,
+#                 stale_warnings_count=stale_count,
+#             )
+
+#         # 7. Ekonomik takvim ve haberleri yenile
+#         macro_events = self.calendar_provider.get_upcoming_and_recent_events(now_utc=ref_utc)
+#         if self.refresh_news:
+#             try:
+#                 self.news_fetcher.refresh_news(now_utc=ref_utc)
+#             except Exception as exc:  # noqa: BLE001
+#                 logger.warning("Haber yenileme uyarısı (teknik + takvim devam ediyor): {}", exc)
+
+#         # 8. Her aktif varlık için sinyal + Gemini veto + Risk + Paper açılış + Telegram
+#         opened_count = 0
+#         sent_count = 0
+#         current_decisions: dict[str, str] = {}
+
+#         for asset_name, frames in frames_by_asset.items():
+#             profile = self.config.assets.assets[asset_name]
+#             df_15m = frames["15m"]
+#             if len(df_15m) < 210:
+#                 current_decisions[asset_name] = "Yetersiz 15m ısınma mumu"
+#                 continue
+
+#             row_15m = df_15m.iloc[-1]
+#             prev_15m = df_15m.iloc[-2]
+#             entry_close_ms = int(row_15m["close_time_ms"])
+#             candle_open_ms = int(row_15m["open_time_ms"])
+
+#             pos_1d = get_latest_closed_row_pos(
+#                 frames["1d"]["close_time_ms"].to_numpy(), entry_close_ms
+#             )
+#             pos_4h = get_latest_closed_row_pos(
+#                 frames["4h"]["close_time_ms"].to_numpy(), entry_close_ms
+#             )
+#             pos_1h = get_latest_closed_row_pos(
+#                 frames["1h"]["close_time_ms"].to_numpy(), entry_close_ms
+#             )
+#             if pos_1d is None or pos_4h is None or pos_1h is None:
+#                 current_decisions[asset_name] = "Üst zaman dilimi kapanış hizası bekleniyor"
+#                 continue
+
+#             articles = self.news_cache.get_recent_articles(
+#                 asset=asset_name,
+#                 now_utc=ref_utc,
+#                 lookback_hours=self.config.settings.news.lookback_hours,
+#             )
+#             assessment = self.gemini_analyzer.analyze_asset_news(
+#                 asset=asset_name,
+#                 articles=articles,
+#                 now_utc=ref_utc,
+#             )
+#             external_vetoes = build_external_veto_reasons(
+#                 assessment=assessment,
+#                 veto_confidence_threshold=self.config.settings.news.veto_confidence_threshold,
+#             )
+
+#             sig = self.signal_engine.evaluate_snapshot(
+#                 asset=asset_name,
+#                 profile=profile,
+#                 row_1d=frames["1d"].iloc[pos_1d],
+#                 row_4h=frames["4h"].iloc[pos_4h],
+#                 row_1h=frames["1h"].iloc[pos_1h],
+#                 row_15m=row_15m,
+#                 prev_15m=prev_15m,
+#                 external_veto_reasons=external_vetoes if external_vetoes else None,
+#             )
+
+#             if not sig.is_actionable:
+#                 reason_txt = sig.veto_reasons[0] if sig.veto_reasons else "NO_TRADE"
+#                 logger.info("{:<5} | Karar: NO_TRADE ({})", asset_name, reason_txt)
+#                 current_decisions[asset_name] = f"NO_TRADE ({reason_txt})"
+#                 continue
+
+#             dir_vetoes = build_external_veto_reasons(
+#                 assessment=assessment,
+#                 candidate_direction=sig.direction,
+#                 veto_confidence_threshold=self.config.settings.news.veto_confidence_threshold,
+#             )
+#             if dir_vetoes:
+#                 logger.info("{:<5} | Gemini yön vetosu: {}", asset_name, dir_vetoes[0])
+#                 current_decisions[asset_name] = f"GEMINI VETO ({dir_vetoes[0]})"
+#                 continue
+
+#             if self.telegram_store.was_signal_sent(sig):
+#                 logger.info(
+#                     "{:<5} | {} sinyali bu 15m mumu için zaten işlendi (idempotency).",
+#                     asset_name,
+#                     sig.direction.value,
+#                 )
+#                 current_decisions[asset_name] = (
+#                     f"{sig.direction.value} (Bu 15m mumu için zaten bildirildi)"
+#                 )
+#                 continue
+
+#             portfolio = self.paper_broker.get_portfolio_state(now_utc=ref_utc)
+#             decision = self.risk_manager.evaluate(
+#                 signal=sig,
+#                 profile=profile,
+#                 portfolio=portfolio,
+#                 now_utc=ref_utc,
+#                 macro_events=macro_events,
+#                 symbol_rules=self.symbol_rules.get(asset_name),
+#             )
+
+#             if not decision.approved or decision.position_plan is None:
+#                 rej_txt = "; ".join(decision.rejection_reasons)
+#                 logger.info(
+#                     "{:<5} | {} sinyali Risk Yöneticisi tarafından reddedildi: {}",
+#                     asset_name,
+#                     sig.direction.value,
+#                     rej_txt,
+#                 )
+#                 current_decisions[asset_name] = f"RİSK REDDİ ({rej_txt})"
+#                 continue
+
+#             opened_pos = self.paper_broker.open_position(
+#                 decision=decision,
+#                 candle_open_ms=candle_open_ms,
+#                 now_utc=ref_utc,
+#             )
+#             opened_count += 1
+#             current_decisions[asset_name] = (
+#                 f"{opened_pos.direction.value} AÇILDI (Giriş: {opened_pos.entry_price:.4f}, Skor: {sig.score:.1f})"
+#             )
+#             logger.info(
+#                 "PAPER AÇILIŞ | {} {} | Giriş={:.4f} SL={:.4f} TP1={:.4f} | "
+#                 "Miktar={} | Kaldıraç={}x | Risk=${:.2f}",
+#                 opened_pos.asset,
+#                 opened_pos.direction.value,
+#                 opened_pos.entry_price,
+#                 opened_pos.initial_stop_loss,
+#                 opened_pos.tp1,
+#                 opened_pos.initial_quantity,
+#                 opened_pos.leverage,
+#                 opened_pos.planned_risk_usd,
+#             )
+
+#             card_html = format_signal_message(
+#                 signal=decision.signal,
+#                 plan=decision.position_plan,
+#                 display_timezone=display_tz,
+#                 news_assessment=assessment,
+#                 max_reasons=self.config.settings.telegram.max_reasons_per_message,
+#                 is_dry_run=self.config.is_dry_run,
+#             )
+#             msg_id = self._safe_send_telegram(card_html)
+#             self.telegram_store.record_sent_signal(
+#                 signal=decision.signal,
+#                 telegram_message_id=msg_id,
+#                 sent_at_utc=ref_utc,
+#             )
+#             sent_count += 1
+
+#         self._last_scan_at = ref_utc
+#         self._last_scan_decisions = current_decisions
+
+#         return CycleSummary(
+#             run_at_utc=ref_utc,
+#             kill_switch_active=False,
+#             closed_positions_count=len(closed_trades),
+#             opened_positions_count=opened_count,
+#             signals_sent_count=sent_count,
+#             evaluated_assets=list(frames_by_asset.keys()),
+#             daily_summary_sent=daily_sent,
+#             stale_warnings_count=stale_count,
+#         )
+
+#     def _safe_cycle(self) -> None:
+#         """Geçici ağ/API hatalarında döngüyü çökertmeden yakalayıp loglar."""
+#         try:
+#             self.run_once()
+#         except Exception as exc:  # noqa: BLE001
+#             self._network_offline = True
+#             logger.exception("Döngü sırasında yakalanan hata (sonraki periyotta devam edilecek): {}", exc)
+#             if self.config.settings.monitoring.enable_watchdog_alerts:
+#                 safe_err = html.escape(str(exc)[:300])
+#                 self._safe_send_telegram(
+#                     f"⚠️ <b>QuantSignalBot Watchdog Uyarısı</b>\n"
+#                     f"Analiz turunda geçici bir hata oluştu, sonraki 15m periyodunda devam edilecek:\n"
+#                     f"<code>{safe_err}</code>"
+#                 )
+
+#     def run_forever(self) -> None:
+#         """7/24 kesintisiz 15m mum kapanışı + canlı Telegram komut dinleme döngüsü."""
+#         buffer_sec = self.config.settings.app.candle_close_buffer_seconds
+#         display_tz = self.config.settings.app.display_timezone
+
+#         logger.info("============================================================")
+#         logger.info("QUANT SIGNAL BOT — PAPER TRADING CANLI DÖNGÜ BAŞLADI (DRY_RUN)")
+#         logger.info("Durdurmak için Ctrl+C tuşlarına basın.")
+#         logger.info("============================================================")
+
+#         acct = self.paper_store.get_account()
+#         enabled_assets = [
+#             name for name, prof in self.config.assets.assets.items() if prof.enabled
+#         ]
+#         self._safe_send_telegram(
+#             "🟢 <b>QuantSignalBot Başlatıldı (7/24 Aktif)</b>\n"
+#             f"• <b>Mod:</b> {'PAPER TRADING (DRY_RUN)' if self.config.is_dry_run else 'CANLI'}\n"
+#             f"• <b>Aktif Varlıklar:</b> <code>{html.escape(', '.join(enabled_assets))}</code>\n"
+#             f"• <b>Güncel Sermaye:</b> ${acct.realized_equity_usd:.2f}\n"
+#             "• <b>Komutlar:</b> <code>/durum</code>, <code>/tara</code>, <code>/pozisyonlar</code>, <code>/rapor</code>"
+#         )
+
+#         try:
+#             self._safe_cycle()
+
+#             while True:
+#                 now = utc_now()
+#                 next_run = compute_next_15m_run_utc(now, buffer_seconds=buffer_sec)
+#                 logger.info(
+#                     "Sonraki 15m analiz zamanı: {} (TR: {})",
+#                     next_run.strftime("%H:%M:%S UTC"),
+#                     format_for_display(next_run, display_tz),
+#                 )
+
+#                 while True:
+#                     cur = utc_now()
+#                     remaining = (next_run - cur).total_seconds()
+#                     if remaining <= 0:
+#                         break
+#                     poll_wait = int(min(5, max(1, remaining)))
+#                     self.poll_telegram_commands(timeout_seconds=poll_wait)
+#                     if remaining <= 1.0:
+#                         time.sleep(0.5)
+
+#                 self._safe_cycle()
+#         except KeyboardInterrupt:
+#             self._safe_send_telegram(
+#                 "🔴 <b>QuantSignalBot Durduruldu</b>\n"
+#                 "Bot terminal üzerinden durduruldu. Yeniden başlatılana kadar yeni sinyal gönderilmeyecek."
+#             )
+#             raise
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+"""15 dakikalık canlı analiz, H1b paper trading yürütme, watchdog ve Telegram döngüsü.
+
+Güvenlik mimarisi:
+1. Çift kilitli DRY_RUN kontrolü: PaperTradingRunner gerçek borsa emri GÖNDERMEZ.
+2. KILL_SWITCH dosyası veya Telegram /kill aktifse yeni işlem açılmaz.
+3. Aynı 15m mumu için ne ikinci emir konur ne ikinci Telegram mesajı atılır.
+4. 'limit' modunda bekleyen geri çekilme emirleri SQLite'ta tutulur, sonraki 4 mumda
+   geri çekilme yakalanırsa Maker (%0.02, 0 slippage) ile açılır.
+"""
+
+from __future__ import annotations
+
+import html
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+from loguru import logger
+
+from src.core.config import AppConfig
+from src.core.time_utils import ensure_utc, format_for_display, utc_now
+from src.data.storage import MarketDataStorage
+from src.execution.market_sync import LiveMarketSyncer, REQUIRED_TIMEFRAMES
+from src.execution.paper_broker import PaperBroker
+from src.execution.store import PaperTradingStore
+from src.monitoring.watchdog import BotWatchdog
+from src.news.cache import NewsCacheStorage
+from src.news.calendar import EconomicCalendarProvider
+from src.news.news_fetcher import NewsFetcher
+from src.news.sentiment_gemini import GeminiNewsAnalyzer, build_external_veto_reasons
+from src.risk.limits import is_kill_switch_active
+from src.risk.manager import RiskManager
+from src.risk.models import SymbolTradingRules
+from src.strategy.models import SignalDirection
+from src.strategy.mtf import get_latest_closed_row_pos
+from src.strategy.signal_engine import SignalEngine, prepare_timeframe_frame
+from src.telegram.client import TelegramClient, TelegramError
+from src.telegram.commands import TelegramCommandRouter
+from src.telegram.formatter import format_signal_message, format_trade_closed_message
+from src.telegram.store import TelegramStateStore
+
+DEFAULT_SYMBOL_RULES: dict[str, SymbolTradingRules] = {
+    "BTC": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=50.0, tick_size=0.1),
+    "ETH": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=20.0, tick_size=0.01),
+    "SOL": SymbolTradingRules(step_size=0.01, min_qty=0.01, min_notional=5.0, tick_size=0.01),
+    "GOLD": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=5.0, tick_size=0.01),
+    "BRENT": SymbolTradingRules(step_size=0.01, min_qty=0.01, min_notional=5.0, tick_size=0.01),
+}
+
+
+@dataclass(frozen=True)
+class CycleSummary:
+    """Tek bir 15m analiz & paper trading döngüsünün sonuç özeti."""
+
+    run_at_utc: datetime
+    kill_switch_active: bool
+    closed_positions_count: int
+    opened_positions_count: int
+    signals_sent_count: int
+    evaluated_assets: list[str]
+    daily_summary_sent: bool = False
+    stale_warnings_count: int = 0
+    pending_limits_placed_count: int = 0
+
+
+def compute_next_15m_run_utc(now_utc: datetime, buffer_seconds: int = 3) -> datetime:
+    """Bir sonraki 15 dakikalık mum kapanış + tampon anını (UTC) hesaplar."""
+    cur = ensure_utc(now_utc)
+    next_quarter_min = ((cur.minute // 15) + 1) * 15
+    base = cur.replace(minute=0, second=0, microsecond=0)
+    target = base + timedelta(minutes=next_quarter_min, seconds=max(1, buffer_seconds))
+    if target <= cur:
+        target += timedelta(minutes=15)
+    return target
+
+
+class PaperTradingRunner:
+    """Veri güncelleme, haber/Gemini, sinyal, risk, paper broker, watchdog ve Telegram yöneticisi."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        project_root: Path,
+        sync_market_data: bool = True,
+        refresh_news: bool = True,
+        telegram_client: TelegramClient | None = None,
+        symbol_rules: dict[str, SymbolTradingRules] | None = None,
+    ) -> None:
+        if not config.is_dry_run:
+            raise RuntimeError(
+                "GÜVENLİK ENGELİ: PaperTradingRunner yalnızca DRY_RUN=true modunda çalışır!"
+            )
+
+        self.config = config
+        self.project_root = Path(project_root)
+        self.sync_market_data = sync_market_data
+        self.refresh_news = refresh_news
+        self.symbol_rules = DEFAULT_SYMBOL_RULES if symbol_rules is None else symbol_rules
+
+        self._network_offline: bool = False
+        self._last_scan_at: datetime | None = None
+        self._last_scan_decisions: dict[str, str] = {}
+
+        data_dir = self.project_root / config.settings.app.data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+
+        self.market_db_path = data_dir / "market_data.db"
+        self.kill_switch_path = self.project_root / config.settings.safety.kill_switch_file
+
+        self.market_storage = MarketDataStorage(db_path=self.market_db_path)
+        self.market_syncer = LiveMarketSyncer(
+            config=config,
+            storage=self.market_storage,
+            db_path=self.market_db_path,
+        )
+
+        self.paper_store = PaperTradingStore(
+            db_path=data_dir / "paper_trading.db",
+            initial_equity_usd=config.settings.paper_trading.initial_equity_usd,
+        )
+        self.paper_broker = PaperBroker(
+            store=self.paper_store,
+            cfg=config.settings.paper_trading,
+        )
+
+        self.news_cache = NewsCacheStorage(db_path=data_dir / "news_cache.db")
+        self.calendar_provider = EconomicCalendarProvider(
+            enable_auto_eia=config.settings.news.enable_auto_eia_schedule,
+            enable_public_feed=config.settings.news.enable_public_calendar_feed,
+            manual_events_path=data_dir / "macro_events.json",
+            cache_path=data_dir / "calendar_cache.json",
+            cache_ttl_minutes=config.settings.monitoring.calendar_cache_ttl_minutes,
+        )
+        self.news_fetcher = NewsFetcher(
+            cache=self.news_cache,
+            finnhub_api_key=(
+                config.env.finnhub_api_key.get_secret_value()
+                if config.env.finnhub_api_key
+                else None
+            ),
+            cryptopanic_api_key=(
+                config.env.cryptopanic_api_key.get_secret_value()
+                if config.env.cryptopanic_api_key
+                else None
+            ),
+            enable_rss_fallback=config.settings.news.enable_rss_fallback,
+        )
+        self.gemini_analyzer = GeminiNewsAnalyzer(
+            api_key=(
+                config.env.gemini_api_key.get_secret_value()
+                if config.env.gemini_api_key
+                else None
+            ),
+            cache=self.news_cache,
+            model_name=config.settings.news.gemini_model,
+            cache_ttl_minutes=config.settings.news.cache_ttl_minutes,
+            veto_confidence_threshold=config.settings.news.veto_confidence_threshold,
+            timeout_seconds=config.settings.news.gemini_timeout_seconds,
+        )
+
+        self.signal_engine = SignalEngine(
+            strategy_cfg=config.strategy,
+            risk_cfg=config.settings.risk,
+        )
+        self.risk_manager = RiskManager(
+            risk_cfg=config.settings.risk,
+            safety_cfg=config.settings.safety,
+            kill_switch_path=self.kill_switch_path,
+        )
+
+        self.telegram_store = TelegramStateStore(db_path=data_dir / "telegram_state.db")
+        self.watchdog = BotWatchdog(
+            store=self.telegram_store,
+            cfg=config.settings.monitoring,
+            display_timezone=config.settings.app.display_timezone,
+        )
+
+        if telegram_client is not None:
+            self.telegram_client = telegram_client
+        else:
+            tok = (
+                config.env.telegram_bot_token.get_secret_value()
+                if config.env.telegram_bot_token
+                else ""
+            )
+            self.telegram_client = TelegramClient(
+                bot_token=tok,
+                default_chat_id=config.env.telegram_chat_id or "",
+            )
+
+        self.command_router = TelegramCommandRouter(
+            config=config,
+            client=self.telegram_client,
+            store=self.telegram_store,
+            kill_switch_path=self.kill_switch_path,
+            portfolio_provider=lambda: self.paper_broker.get_portfolio_state(),
+            events_provider=lambda: self.calendar_provider.get_upcoming_and_recent_events(),
+            positions_provider=lambda: self.paper_store.get_open_positions(),
+            paper_report_provider=lambda: self.paper_broker.get_performance_summary(),
+            latest_scan_provider=lambda: (self._last_scan_at, dict(self._last_scan_decisions)),
+        )
+
+    def _can_send_telegram(self) -> bool:
+        return (
+            self.config.settings.telegram.enabled
+            and self.telegram_client.is_configured
+        )
+
+    def _safe_send_telegram(self, html_text: str) -> int | None:
+        if not self._can_send_telegram():
+            return None
+        try:
+            return self.telegram_client.send_message(text=html_text)
+        except TelegramError as exc:
+            logger.warning("Telegram mesajı gönderilemedi: {}", exc)
+            return None
+
+    def poll_telegram_commands(self, timeout_seconds: int = 1) -> int:
+        """Bekleyen Telegram komutlarını güvenli biçimde işler."""
+        if not self._can_send_telegram():
+            return 0
+        try:
+            return self.command_router.poll_once(timeout_seconds=timeout_seconds)
+        except TelegramError as exc:
+            logger.warning("Telegram komut kontrolü hatası: {}", exc)
+            return 0
+
+    def _run_watchdog_and_daily_report(
+        self,
+        ref_utc: datetime,
+        latest_15m_map: dict[str, pd.DataFrame],
+        kill_switch_active: bool,
+    ) -> tuple[bool, int]:
+        """Veri tazeliğini kontrol eder ve zamanı geldiyse günlük UTC özetini gönderir."""
+        stale_warnings = self.watchdog.check_data_freshness(
+            latest_15m_by_asset=latest_15m_map,
+            profiles=self.config.assets.assets,
+            now_utc=ref_utc,
+        )
+        for warn in stale_warnings:
+            logger.warning("WATCHDOG VERİ UYARISI | {}", warn)
+
+        daily_sent = False
+        if self.watchdog.should_send_daily_summary(ref_utc):
+            perf = self.paper_broker.get_performance_summary(now_utc=ref_utc)
+            enabled_assets = [
+                name for name, prof in self.config.assets.assets.items() if prof.enabled
+            ]
+            summary_html = self.watchdog.build_daily_summary_html(
+                now_utc=ref_utc,
+                perf_summary=perf,
+                enabled_assets=enabled_assets,
+                kill_switch_active=kill_switch_active,
+                stale_warnings=stale_warnings,
+            )
+            self._safe_send_telegram(summary_html)
+            self.watchdog.mark_daily_summary_sent(ref_utc)
+            daily_sent = True
+            logger.info("Günlük otomatik UTC performans özeti gönderildi/kaydedildi.")
+
+        return daily_sent, len(stale_warnings)
+
+    def run_once(self, now_utc: datetime | None = None) -> CycleSummary:
+        """Tek bir 15 dakikalık analiz + paper pozisyon + watchdog + bildirim turunu yürütür."""
+        ref_utc = utc_now() if now_utc is None else ensure_utc(now_utc)
+        display_tz = self.config.settings.app.display_timezone
+        use_limit_mode = self.config.settings.paper_trading.entry_order_type == "limit"
+
+        # 1. Önce Telegram komutlarını kontrol et (/kill gelmiş olabilir)
+        self.poll_telegram_commands(timeout_seconds=1)
+
+        # 2. Piyasa verilerini güncelle ve bağlantı kesintisi/geri dönüşünü izle
+        if self.sync_market_data:
+            sync_counts = self.market_syncer.sync_all_enabled(now_utc=ref_utc)
+            logger.info("Piyasa verisi güncellendi: {}", sync_counts)
+            total_synced = sum(sync_counts.values())
+            if sync_counts and total_synced == 0:
+                if not self._network_offline:
+                    logger.warning(
+                        "Borsa veri akışına erişilemedi (internet kesintisi); bağlantı gelince Telegram'a bilgi verilecek."
+                    )
+                self._network_offline = True
+            elif total_synced > 0 and self._network_offline:
+                self._network_offline = False
+                self._safe_send_telegram(
+                    "🌐 <b>QuantSignalBot — Bağlantı Yeniden Sağlandı</b>\n"
+                    "Borsa veri akışı normale döndü, 15m analiz döngüsü kesintisiz devam ediyor."
+                )
+
+        # 3. Aktif varlıkların 4 zaman dilimli verilerini hazırla
+        frames_by_asset: dict[str, dict[str, pd.DataFrame]] = {}
+        latest_15m_map: dict[str, pd.DataFrame] = {}
+
+        for asset_name, profile in self.config.assets.assets.items():
+            if not profile.enabled:
+                continue
+
+            symbol = profile.symbol.upper()
+            funding_df = (
+                self.market_storage.load_funding_rates(symbol)
+                if profile.uses_derivatives_data
+                else None
+            )
+            deriv_df = (
+                self.market_storage.load_derivatives_metrics(symbol, period="1h")
+                if profile.uses_derivatives_data
+                else None
+            )
+
+            frames: dict[str, pd.DataFrame] = {}
+            missing_tf = False
+            for tf in REQUIRED_TIMEFRAMES:
+                raw = self.market_storage.load_ohlcv(symbol, tf)
+                if raw.empty:
+                    logger.warning("{} ({}) için {} verisi boş, atlanıyor.", asset_name, symbol, tf)
+                    missing_tf = True
+                    break
+                frames[tf] = prepare_timeframe_frame(
+                    ohlcv_df=raw,
+                    strategy_cfg=self.config.strategy,
+                    funding_df=funding_df if tf == "1h" else None,
+                    derivatives_df=deriv_df if tf == "1h" else None,
+                    include_derivatives=(tf == "1h" and profile.uses_derivatives_data),
+                )
+
+            if missing_tf:
+                continue
+
+            frames_by_asset[asset_name] = frames
+            latest_15m_map[asset_name] = frames["15m"]
+
+        ks_active, ks_reason = is_kill_switch_active(self.kill_switch_path)
+        macro_events = self.calendar_provider.get_upcoming_and_recent_events(now_utc=ref_utc)
+
+        # 4a. Limit modunda bekleyen geri çekilme emirlerini yeni 15m mumlarıyla doldur/iptal et
+        opened_count = 0
+        if use_limit_mode and not ks_active:
+            filled_positions = self.paper_broker.process_pending_limits(
+                latest_15m_by_asset=latest_15m_map,
+                asset_profiles=self.config.assets.assets,
+                risk_manager=self.risk_manager,
+                symbol_rules=self.symbol_rules,
+                macro_events=macro_events,
+                now_utc=ref_utc,
+            )
+            for pos in filled_positions:
+                opened_count += 1
+                fill_tag = "MAKER (%0.02, 0 slippage)" if pos.entered_via_limit else "TAKER (Gap)"
+                logger.info(
+                    "PAPER LİMİT DOLUMU | {} {} ({}) | Giriş={:.4f} SL={:.4f} TP1={:.4f} | Miktar={} | {}x",
+                    pos.asset,
+                    pos.direction.value,
+                    fill_tag,
+                    pos.entry_price,
+                    pos.initial_stop_loss,
+                    pos.tp1,
+                    pos.initial_quantity,
+                    pos.leverage,
+                )
+                self._safe_send_telegram(
+                    f"✅ <b>PAPER LİMİT EMİR DOLDU — {html.escape(pos.asset)} {pos.direction.value}</b>\n"
+                    f"• <b>Yürütme:</b> {fill_tag}\n"
+                    f"• <b>Dolum:</b> <code>{pos.entry_price:.4f}</code> | <b>SL:</b> <code>{pos.initial_stop_loss:.4f}</code>\n"
+                    f"• <b>TP1/TP2/TP3:</b> <code>{pos.tp1:.4f}</code> / <code>{pos.tp2:.4f}</code> / <code>{pos.tp3:.4f}</code>\n"
+                    f"• <b>Miktar:</b> {pos.initial_quantity} ({pos.leverage}x) | <b>Risk:</b> ${pos.planned_risk_usd:.2f}"
+                )
+
+        # 4b. Açık paper pozisyonları yeni kapanan 15m mumlarıyla güncelle (SL/TP/PROFIT_LOCK kontrolü)
+        closed_trades = self.paper_broker.update_open_positions(
+            latest_15m_by_asset=latest_15m_map,
+            now_utc=ref_utc,
+        )
+        if closed_trades:
+            acct = self.paper_store.get_account(now_utc=ref_utc)
+            for tr in closed_trades:
+                logger.info(
+                    "PAPER KAPANIŞ | {} {} ({}) | Net: ${:+.2f} ({:+.2f}R) | Yeni Sermaye: ${:.2f}",
+                    tr.asset,
+                    tr.direction.value,
+                    tr.exit_reason,
+                    tr.net_pnl_usd,
+                    tr.r_multiple,
+                    acct.realized_equity_usd,
+                )
+                msg_html = format_trade_closed_message(
+                    trade=tr,
+                    new_equity_usd=acct.realized_equity_usd,
+                    display_timezone=display_tz,
+                )
+                self._safe_send_telegram(msg_html)
+
+        # 5. Watchdog veri kontrolü ve günlük UTC rapor kontrolü
+        daily_sent, stale_count = self._run_watchdog_and_daily_report(
+            ref_utc=ref_utc,
+            latest_15m_map=latest_15m_map,
+            kill_switch_active=ks_active,
+        )
+
+        # 6. Kill Switch kontrolü — aktifse yeni sinyal/pozisyon açmadan çık
+        if ks_active:
+            logger.warning("Kill Switch aktif -> yeni işlem taraması atlandı ({})", ks_reason)
+            self._last_scan_at = ref_utc
+            self._last_scan_decisions = {
+                a: "KILL_SWITCH AKTİF (Tarama durduruldu)" for a in frames_by_asset
+            }
+            return CycleSummary(
+                run_at_utc=ref_utc,
+                kill_switch_active=True,
+                closed_positions_count=len(closed_trades),
+                opened_positions_count=opened_count,
+                signals_sent_count=0,
+                evaluated_assets=list(frames_by_asset.keys()),
+                daily_summary_sent=daily_sent,
+                stale_warnings_count=stale_count,
+                pending_limits_placed_count=0,
+            )
+
+        # 7. Haberleri yenile
+        if self.refresh_news:
+            try:
+                self.news_fetcher.refresh_news(now_utc=ref_utc)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Haber yenileme uyarısı (teknik + takvim devam ediyor): {}", exc)
+
+        # 8. Tüm aktif varlıkları tara ve aksiyon sinyallerini skora göre sırala (BacktestEngine ile birebir)
+        sent_count = 0
+        pending_placed_count = 0
+        current_decisions: dict[str, str] = {}
+        actionable_candidates = []
+
+        for asset_name, frames in frames_by_asset.items():
+            profile = self.config.assets.assets[asset_name]
+            df_15m = frames["15m"]
+            if len(df_15m) < 210:
+                current_decisions[asset_name] = "Yetersiz 15m ısınma mumu"
+                continue
+
+            row_15m = df_15m.iloc[-1]
+            prev_15m = df_15m.iloc[-2]
+            entry_close_ms = int(row_15m["close_time_ms"])
+            candle_open_ms = int(row_15m["open_time_ms"])
+
+            pos_1d = get_latest_closed_row_pos(
+                frames["1d"]["close_time_ms"].to_numpy(), entry_close_ms
+            )
+            pos_4h = get_latest_closed_row_pos(
+                frames["4h"]["close_time_ms"].to_numpy(), entry_close_ms
+            )
+            pos_1h = get_latest_closed_row_pos(
+                frames["1h"]["close_time_ms"].to_numpy(), entry_close_ms
+            )
+            if pos_1d is None or pos_4h is None or pos_1h is None:
+                current_decisions[asset_name] = "Üst zaman dilimi kapanış hizası bekleniyor"
+                continue
+
+            articles = self.news_cache.get_recent_articles(
+                asset=asset_name,
+                now_utc=ref_utc,
+                lookback_hours=self.config.settings.news.lookback_hours,
+            )
+            assessment = self.gemini_analyzer.analyze_asset_news(
+                asset=asset_name,
+                articles=articles,
+                now_utc=ref_utc,
+            )
+            external_vetoes = build_external_veto_reasons(
+                assessment=assessment,
+                veto_confidence_threshold=self.config.settings.news.veto_confidence_threshold,
+            )
+
+            sig = self.signal_engine.evaluate_snapshot(
+                asset=asset_name,
+                profile=profile,
+                row_1d=frames["1d"].iloc[pos_1d],
+                row_4h=frames["4h"].iloc[pos_4h],
+                row_1h=frames["1h"].iloc[pos_1h],
+                row_15m=row_15m,
+                prev_15m=prev_15m,
+                external_veto_reasons=external_vetoes if external_vetoes else None,
+            )
+
+            if not sig.is_actionable:
+                reason_txt = sig.veto_reasons[0] if sig.veto_reasons else "NO_TRADE"
+                logger.info("{:<5} | Karar: NO_TRADE ({})", asset_name, reason_txt)
+                current_decisions[asset_name] = f"NO_TRADE ({reason_txt})"
+                continue
+
+            dir_vetoes = build_external_veto_reasons(
+                assessment=assessment,
+                candidate_direction=sig.direction,
+                veto_confidence_threshold=self.config.settings.news.veto_confidence_threshold,
+            )
+            if dir_vetoes:
+                logger.info("{:<5} | Gemini yön vetosu: {}", asset_name, dir_vetoes[0])
+                current_decisions[asset_name] = f"GEMINI VETO ({dir_vetoes[0]})"
+                continue
+
+            if self.telegram_store.was_signal_sent(sig):
+                logger.info(
+                    "{:<5} | {} sinyali bu 15m mumu için zaten işlendi (idempotency).",
+                    asset_name,
+                    sig.direction.value,
+                )
+                current_decisions[asset_name] = (
+                    f"{sig.direction.value} (Bu 15m mumu için zaten bildirildi)"
+                )
+                continue
+
+            actionable_candidates.append((asset_name, profile, sig, assessment, candle_open_ms))
+
+        # Deterministik yüksek skor önceliği (BacktestEngine ile birebir)
+        actionable_candidates.sort(key=lambda item: (-item[2].score, item[0]))
+
+        for asset_name, profile, sig, assessment, candle_open_ms in actionable_candidates:
+            portfolio = self.paper_broker.get_portfolio_state(now_utc=ref_utc)
+
+            if use_limit_mode:
+                lim_px = (
+                    float(sig.entry_zone_low)
+                    if (sig.direction == SignalDirection.LONG and sig.entry_zone_low is not None)
+                    else float(sig.entry_zone_high)
+                    if (sig.direction == SignalDirection.SHORT and sig.entry_zone_high is not None)
+                    else float(sig.entry_price or 0.0)
+                )
+                assert sig.stop_loss is not None and sig.tp1 is not None
+                stop_dist = abs(lim_px - sig.stop_loss)
+                if stop_dist <= 0.0 or lim_px <= 0.0:
+                    current_decisions[asset_name] = "Geçersiz limit/stop geometrisi"
+                    continue
+                preview_sig = replace(
+                    sig,
+                    entry_price=lim_px,
+                    stop_distance_pct=(stop_dist / lim_px) * 100.0,
+                    rr_tp1=abs(sig.tp1 - lim_px) / stop_dist,
+                )
+                decision = self.risk_manager.evaluate(
+                    signal=preview_sig,
+                    profile=profile,
+                    portfolio=portfolio,
+                    now_utc=ref_utc,
+                    macro_events=macro_events,
+                    symbol_rules=self.symbol_rules.get(asset_name),
+                )
+                if not decision.approved or decision.position_plan is None:
+                    rej_txt = "; ".join(decision.rejection_reasons)
+                    logger.info(
+                        "{:<5} | {} limit adayı Risk Yöneticisi tarafından reddedildi: {}",
+                        asset_name,
+                        sig.direction.value,
+                        rej_txt,
+                    )
+                    current_decisions[asset_name] = f"RİSK REDDİ ({rej_txt})"
+                    continue
+
+                pending_order = self.paper_broker.place_pending_limit(
+                    signal=sig,
+                    candle_open_ms=candle_open_ms,
+                    now_utc=ref_utc,
+                )
+                pending_placed_count += 1
+                current_decisions[asset_name] = (
+                    f"{pending_order.direction.value} LİMİT EMRİ KONDU "
+                    f"(Limit: {pending_order.limit_price:.4f}, {pending_order.bars_remaining} mum, Skor: {sig.score:.1f})"
+                )
+                logger.info(
+                    "PAPER LİMİT EMRİ | {} {} | Limit={:.4f} SL={:.4f} TP1={:.4f} | Süre={} mum (60 dk)",
+                    pending_order.asset,
+                    pending_order.direction.value,
+                    pending_order.limit_price,
+                    pending_order.stop_loss,
+                    pending_order.tp1,
+                    pending_order.bars_remaining,
+                )
+
+                card_html = format_signal_message(
+                    signal=decision.signal,
+                    plan=decision.position_plan,
+                    display_timezone=display_tz,
+                    news_assessment=assessment,
+                    max_reasons=self.config.settings.telegram.max_reasons_per_message,
+                    is_dry_run=self.config.is_dry_run,
+                )
+                msg_id = self._safe_send_telegram(card_html)
+                self.telegram_store.record_sent_signal(
+                    signal=decision.signal,
+                    telegram_message_id=msg_id,
+                    sent_at_utc=ref_utc,
+                )
+                sent_count += 1
+            else:
+                decision = self.risk_manager.evaluate(
+                    signal=sig,
+                    profile=profile,
+                    portfolio=portfolio,
+                    now_utc=ref_utc,
+                    macro_events=macro_events,
+                    symbol_rules=self.symbol_rules.get(asset_name),
+                )
+                if not decision.approved or decision.position_plan is None:
+                    rej_txt = "; ".join(decision.rejection_reasons)
+                    logger.info(
+                        "{:<5} | {} sinyali Risk Yöneticisi tarafından reddedildi: {}",
+                        asset_name,
+                        sig.direction.value,
+                        rej_txt,
+                    )
+                    current_decisions[asset_name] = f"RİSK REDDİ ({rej_txt})"
+                    continue
+
+                opened_pos = self.paper_broker.open_position(
+                    decision=decision,
+                    candle_open_ms=candle_open_ms,
+                    now_utc=ref_utc,
+                )
+                opened_count += 1
+                current_decisions[asset_name] = (
+                    f"{opened_pos.direction.value} AÇILDI (Giriş: {opened_pos.entry_price:.4f}, Skor: {sig.score:.1f})"
+                )
+                logger.info(
+                    "PAPER AÇILIŞ | {} {} | Giriş={:.4f} SL={:.4f} TP1={:.4f} | "
+                    "Miktar={} | Kaldıraç={}x | Risk=${:.2f}",
+                    opened_pos.asset,
+                    opened_pos.direction.value,
+                    opened_pos.entry_price,
+                    opened_pos.initial_stop_loss,
+                    opened_pos.tp1,
+                    opened_pos.initial_quantity,
+                    opened_pos.leverage,
+                    opened_pos.planned_risk_usd,
+                )
+
+                card_html = format_signal_message(
+                    signal=decision.signal,
+                    plan=decision.position_plan,
+                    display_timezone=display_tz,
+                    news_assessment=assessment,
+                    max_reasons=self.config.settings.telegram.max_reasons_per_message,
+                    is_dry_run=self.config.is_dry_run,
+                )
+                msg_id = self._safe_send_telegram(card_html)
+                self.telegram_store.record_sent_signal(
+                    signal=decision.signal,
+                    telegram_message_id=msg_id,
+                    sent_at_utc=ref_utc,
+                )
+                sent_count += 1
+
+        self._last_scan_at = ref_utc
+        self._last_scan_decisions = current_decisions
+
+        return CycleSummary(
+            run_at_utc=ref_utc,
+            kill_switch_active=False,
+            closed_positions_count=len(closed_trades),
+            opened_positions_count=opened_count,
+            signals_sent_count=sent_count,
+            evaluated_assets=list(frames_by_asset.keys()),
+            daily_summary_sent=daily_sent,
+            stale_warnings_count=stale_count,
+            pending_limits_placed_count=pending_placed_count,
+        )
+
+    def _safe_cycle(self) -> None:
+        """Geçici ağ/API hatalarında döngüyü çökertmeden yakalayıp loglar."""
+        try:
+            self.run_once()
+        except Exception as exc:  # noqa: BLE001
+            self._network_offline = True
+            logger.exception("Döngü sırasında yakalanan hata (sonraki periyotta devam edilecek): {}", exc)
+            if self.config.settings.monitoring.enable_watchdog_alerts:
+                safe_err = html.escape(str(exc)[:300])
+                self._safe_send_telegram(
+                    f"⚠️ <b>QuantSignalBot Watchdog Uyarısı</b>\n"
+                    f"Analiz turunda geçici bir hata oluştu, sonraki 15m periyodunda devam edilecek:\n"
+                    f"<code>{safe_err}</code>"
+                )
+
+    def run_forever(self) -> None:
+        """7/24 kesintisiz 15m mum kapanışı + canlı Telegram komut dinleme döngüsü."""
+        buffer_sec = self.config.settings.app.candle_close_buffer_seconds
+        display_tz = self.config.settings.app.display_timezone
+
+        logger.info("============================================================")
+        logger.info("QUANT SIGNAL BOT — H1b PAPER TRADING CANLI DÖNGÜ BAŞLADI (DRY_RUN)")
+        logger.info("Durdurmak için Ctrl+C tuşlarına basın.")
+        logger.info("============================================================")
+
+        acct = self.paper_store.get_account()
+        enabled_assets = [
+            name for name, prof in self.config.assets.assets.items() if prof.enabled
+        ]
+        pt_cfg = self.config.settings.paper_trading
+        exec_mode = (
+            f"LIMIT MAKER ({pt_cfg.limit_expiry_bars_15m} mum)"
+            if pt_cfg.entry_order_type == "limit"
+            else "MARKET"
+        )
+        ema_mode = self.config.strategy.thresholds.macro_ema200_filter.upper()
+
+        self._safe_send_telegram(
+            "🟢 <b>QuantSignalBot Başlatıldı (H1b | 7/24 Aktif)</b>\n"
+            f"• <b>Mod:</b> {'PAPER TRADING (DRY_RUN)' if self.config.is_dry_run else 'CANLI'} | {exec_mode}\n"
+            f"• <b>Makro Filtre:</b> EMA200={ema_mode} | TP2 Kâr Kilidi={'AÇIK' if pt_cfg.move_sl_to_tp1_after_tp2 else 'KAPALI'}\n"
+            f"• <b>Aktif Varlıklar:</b> <code>{html.escape(', '.join(enabled_assets))}</code>\n"
+            f"• <b>Güncel Sermaye:</b> ${acct.realized_equity_usd:.2f}\n"
+            "• <b>Komutlar:</b> <code>/durum</code>, <code>/tara</code>, <code>/pozisyonlar</code>, <code>/rapor</code>"
+        )
+
+        try:
+            self._safe_cycle()
+
+            while True:
+                now = utc_now()
+                next_run = compute_next_15m_run_utc(now, buffer_seconds=buffer_sec)
+                logger.info(
+                    "Sonraki 15m analiz zamanı: {} (TR: {})",
+                    next_run.strftime("%H:%M:%S UTC"),
+                    format_for_display(next_run, display_tz),
+                )
+
+                while True:
+                    cur = utc_now()
+                    remaining = (next_run - cur).total_seconds()
+                    if remaining <= 0:
+                        break
+                    poll_wait = int(min(5, max(1, remaining)))
+                    self.poll_telegram_commands(timeout_seconds=poll_wait)
+                    if remaining <= 1.0:
+                        time.sleep(0.5)
+
+                self._safe_cycle()
+        except KeyboardInterrupt:
+            self._safe_send_telegram(
+                "🔴 <b>QuantSignalBot Durduruldu</b>\n"
+                "Bot terminal üzerinden durduruldu. Yeniden başlatılana kadar yeni sinyal gönderilmeyecek."
+            )
+            raise

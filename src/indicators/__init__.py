@@ -1,0 +1,1 @@
+"""Saf, birim testli teknik ve kripto türev indikatör katmanı."""

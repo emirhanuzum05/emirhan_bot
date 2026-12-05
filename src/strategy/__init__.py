@@ -1,0 +1,1 @@
+"""Strateji katmanı: piyasa rejimi, skorlama ve çoklu zaman dilimli sinyal motoru."""
