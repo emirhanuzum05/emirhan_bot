@@ -688,6 +688,8 @@ from src.observability.pulse import (
     format_immediate_alert_html,
 )
 
+from src.observability.resilience import CandleCursorStore, HealthcheckPinger
+
 DEFAULT_SYMBOL_RULES: dict[str, SymbolTradingRules] = {
     "BTC": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=50.0, tick_size=0.1),
     "ETH": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=20.0, tick_size=0.01),
@@ -735,6 +737,7 @@ class PaperTradingRunner:
         telegram_client: TelegramClient | None = None,
         symbol_rules: dict[str, SymbolTradingRules] | None = None,
         observability_db_path: Path | str | None = None,
+        healthcheck_url: str | None = None,
     ) -> None:
         if not config.is_dry_run:
             raise RuntimeError(
@@ -829,6 +832,12 @@ class PaperTradingRunner:
             else (data_dir / "observability.db")
         )
         self.obs_store = ObservabilityStore(db_path=self.observability_db_path)
+        self.cursor_store = CandleCursorStore(db_path=self.observability_db_path)
+        self.healthcheck = (
+            HealthcheckPinger(ping_url=healthcheck_url)
+            if healthcheck_url is not None
+            else HealthcheckPinger.from_env(env_file=self.project_root / ".env")
+        )
         self.alert_dispatcher = TieredAlertDispatcher(cooldown_minutes=60)
         self.fingerprint = build_fingerprint(
             config.strategy.model_dump() if hasattr(config.strategy, "model_dump") else str(config.strategy),
@@ -1234,6 +1243,7 @@ class PaperTradingRunner:
         current_decisions: dict[str, str] = {}
         actionable_candidates = []
         cycle_observations = []
+        processed_cursors: list[tuple[str, str, int]] = []
 
         for asset_name, frames in frames_by_asset.items():
             profile = self.config.assets.assets[asset_name]
@@ -1246,6 +1256,10 @@ class PaperTradingRunner:
             prev_15m = df_15m.iloc[-2]
             entry_close_ms = int(row_15m["close_time_ms"])
             candle_open_ms = int(row_15m["open_time_ms"])
+            if self.cursor_store.is_already_processed(asset_name, candle_open_ms, timeframe="15m"):
+                logger.debug("{:<5} | 15m mumu ({}) daha once islendi (cursor idempotent).", asset_name, candle_open_ms)
+                current_decisions[asset_name] = "Zaten islendi (cursor)"
+                continue
 
             pos_1d = get_latest_closed_row_pos(
                 frames["1d"]["close_time_ms"].to_numpy(), entry_close_ms
@@ -1318,6 +1332,7 @@ class PaperTradingRunner:
                     obs.regime.bars_in_regime,
                 )
                 cycle_observations.append(obs)
+                processed_cursors.append((asset_name, "15m", candle_open_ms))
             except Exception as obs_exc:  # noqa: BLE001
                 logger.warning("{} gozlem kaydi atlandi: {}", asset_name, obs_exc)
 
@@ -1363,6 +1378,12 @@ class PaperTradingRunner:
                         record_cycle_observation(self.obs_store, obs_item)
             except Exception as obs_exc:  # noqa: BLE001
                 logger.warning("Observability batch yazimi atlandi: {}", obs_exc)
+
+        if processed_cursors:
+            try:
+                self.cursor_store.mark_many_processed(processed_cursors, now_utc=ref_utc)
+            except Exception as cur_exc:  # noqa: BLE001
+                logger.warning("Cursor kaydi atlandi: {}", cur_exc)
 
         actionable_candidates.sort(key=lambda item: (-item[2].score, item[0]))
 
@@ -1523,9 +1544,14 @@ class PaperTradingRunner:
 
     def _safe_cycle(self) -> None:
         """Geçici ağ/API hatalarında döngüyü çökertmeden yakalayıp loglar."""
+        self.healthcheck.ping_start()
         try:
-            self.run_once()
+            summary = self.run_once()
+            self.healthcheck.ping_ok(
+                f"assets={len(summary.evaluated_assets)} opened={summary.opened_positions_count} sent={summary.signals_sent_count}"
+            )
         except Exception as exc:  # noqa: BLE001
+            self.healthcheck.ping_fail(str(exc)[:250])
             self._network_offline = True
             logger.exception("Döngü sırasında yakalanan hata (sonraki periyotta devam edilecek): {}", exc)
             if self.config.settings.monitoring.enable_watchdog_alerts:
