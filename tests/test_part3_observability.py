@@ -150,7 +150,7 @@ def test_tiered_alert_dispatcher_and_pulse_html(tmp_path):
     warn_msg = AlertMessage(key="stale_btc", severity="WARN", title="Bayat Veri", body="BTC 45 dk eski", created_at_utc=now)
     assert disp.submit(warn_msg) is True
     assert disp.submit(warn_msg) is False
-    assert "⚠️" in format_immediate_alert_html(warn_msg)
+    assert "\u26a0\ufe0f" in format_immediate_alert_html(warn_msg)
 
     db_path = tmp_path / "obs.db"
     store = ObservabilityStore(db_path=db_path)
@@ -180,7 +180,7 @@ def test_tiered_alert_dispatcher_and_pulse_html(tmp_path):
         ram_mb=132.0,
     )
     assert "GÜNLÜK NABIZ KARTI" in card
-    assert "Altın Örnek: ✅ PASS" in card
+    assert "Alt\u0131n \u00d6rnek: \u2705 PASS" in card
     assert "regime_1h_trend" in card
     assert "BTCUSDT" in card
 

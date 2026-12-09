@@ -211,6 +211,8 @@ from src.telegram.formatter import (
 from src.telegram.store import TelegramStateStore
 
 
+from src.observability.security import TelegramAccessGuard
+
 class TelegramCommandRouter:
     """Gelen Telegram komutlarını yetki kontrolünden geçirip yanıtlayan sınıf."""
 
@@ -225,6 +227,7 @@ class TelegramCommandRouter:
         positions_provider: Callable[[], list[Any]] | None = None,
         paper_report_provider: Callable[[], dict[str, Any] | None] | None = None,
         latest_scan_provider: Callable[[], tuple[datetime | None, dict[str, str]]] | None = None,
+        pulse_provider: Callable[[], str] | None = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -235,31 +238,33 @@ class TelegramCommandRouter:
         self.positions_provider = positions_provider
         self.paper_report_provider = paper_report_provider
         self.latest_scan_provider = latest_scan_provider
+        self.pulse_provider = pulse_provider
+        self.access_guard = TelegramAccessGuard(
+            allowed_chat_ids=config.env.telegram_chat_id,
+            mutation_cooldown_seconds=10,
+        )
 
     def is_authorized_chat(self, chat_id: str) -> bool:
-        """Gelen chat_id'nin .env içindeki yetkili TELEGRAM_CHAT_ID ile eşleştiğini doğrular."""
-        expected = (self.config.env.telegram_chat_id or "").strip()
-        if not expected:
-            return False
-        return str(chat_id).strip() == expected
+        """Constant-time chat_id allowlist check."""
+        return self.access_guard.is_authorized(chat_id)
 
     def handle_message(self, msg: TelegramIncomingMessage) -> str | None:
         """Tek bir gelen Telegram mesajını işler ve yanıt metnini döndürür (yetkisizse None)."""
-        if not self.is_authorized_chat(msg.chat_id):
-            logger.warning(
-                "Yetkisiz Telegram chat_id ({}) komutu yok sayıldı.",
-                msg.chat_id,
-            )
-            return None
+        access = self.access_guard.authorize_command(msg.chat_id, msg.text)
+        if not access.allowed:
+            if not self.access_guard.is_authorized(msg.chat_id):
+                logger.warning("Yetkisiz Telegram chat_id ({}) reddedildi.", msg.chat_id)
+                return None
+            return f"\u23f3 {access.reason}"
 
-        raw_cmd = msg.text.strip().split()[0].lower() if msg.text.strip() else ""
-        cmd = raw_cmd.split("@")[0]
+        cmd = access.command
 
         if cmd in ("/start", "/help", "/yardim"):
             return (
                 "<b>🤖 QuantSignalBot Komutları (Paper Trading Modu)</b>\n"
                 "• <code>/durum</code> — Sistem, sanal bakiye ve Kill Switch durumu\n"
                 "• <code>/tara</code> — 4 varlığın son 15m piyasa tarama kararları\n"
+                "\u2022 <code>/nabiz</code> \u2014 Kap\u0131 hunisi, near-miss, rejim ve sistem nab\u0131z kart\u0131\n"
                 "• <code>/pozisyonlar</code> — Açık paper pozisyonlar ve anlık PnL\n"
                 "• <code>/rapor</code> — Kümülatif paper trading performans özeti\n"
                 "• <code>/sinyaller</code> — Son gönderilen sinyallerin özeti\n"
@@ -303,6 +308,11 @@ class TelegramCommandRouter:
             for asset, status_txt in decisions.items():
                 lines.append(f"• <b>{html.escape(asset)}:</b> {html.escape(status_txt)}")
             return "\n".join(lines)
+
+        if cmd in ("/nabiz", "/pulse"):
+            if self.pulse_provider is None:
+                return "<b>\U0001fac0 Nab\u0131z Kart\u0131</b>\nG\u00f6zlemlenebilirlik sa\u011flay\u0131c\u0131s\u0131 ba\u011fl\u0131 de\u011fil."
+            return self.pulse_provider()
 
         if cmd in ("/pozisyonlar", "/positions"):
             positions = self.positions_provider() if self.positions_provider else []

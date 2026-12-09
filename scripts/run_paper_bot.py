@@ -58,12 +58,25 @@ def main() -> int:
         action="store_true",
         help="Binance'ten yeni mum çekmeyi atla (mevcut yerel veritabanını kullan)",
     )
+    parser.add_argument(
+        "--env-file",
+        default=".env",
+        help="Ortam dosyasi (PC test botu icin orn: .env.dev)",
+    )
+    parser.add_argument(
+        "--obs-db",
+        default=None,
+        help="Observability SQLite yolu (varsayilan: data/observability.db)",
+    )
     args = parser.parse_args()
 
     try:
+        env_path = Path(args.env_file)
+        if not env_path.is_absolute():
+            env_path = PROJECT_ROOT / env_path
         config = load_config(
             config_dir=PROJECT_ROOT / "config",
-            env_file=PROJECT_ROOT / ".env",
+            env_file=env_path,
         )
     except ConfigError as exc:
         print(f"[HATA] Konfigürasyon yüklenemedi:\n{exc}", file=sys.stderr)
@@ -82,11 +95,15 @@ def main() -> int:
         return 1
 
     try:
+        obs_db_path = Path(args.obs_db) if args.obs_db else None
+        if obs_db_path is None and Path(args.env_file).name != ".env":
+            obs_db_path = PROJECT_ROOT / config.settings.app.data_dir / "observability_dev.db"
         runner = PaperTradingRunner(
             config=config,
             project_root=PROJECT_ROOT,
             sync_market_data=not args.no_sync,
             refresh_news=True,
+            observability_db_path=obs_db_path,
         )
 
         if args.reset_paper:

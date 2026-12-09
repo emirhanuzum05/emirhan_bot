@@ -674,6 +674,20 @@ from src.telegram.commands import TelegramCommandRouter
 from src.telegram.formatter import format_signal_message, format_trade_closed_message
 from src.telegram.store import TelegramStateStore
 
+from src.core.time_utils import ms_to_utc as _obs_ms_to_utc
+from src.data.session_calendar import evaluate_session_and_freshness
+from src.observability import ObservabilityStore, build_fingerprint
+from src.observability.funnel import extract_cycle_observation, record_cycle_observation
+from src.observability.parity import verify_golden_sample
+from src.observability.pulse import (
+    AlertMessage,
+    TieredAlertDispatcher,
+    build_daily_pulse_html,
+    collect_pulse_metrics,
+    evaluate_poisson_signal_rate,
+    format_immediate_alert_html,
+)
+
 DEFAULT_SYMBOL_RULES: dict[str, SymbolTradingRules] = {
     "BTC": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=50.0, tick_size=0.1),
     "ETH": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=20.0, tick_size=0.01),
@@ -720,6 +734,7 @@ class PaperTradingRunner:
         refresh_news: bool = True,
         telegram_client: TelegramClient | None = None,
         symbol_rules: dict[str, SymbolTradingRules] | None = None,
+        observability_db_path: Path | str | None = None,
     ) -> None:
         if not config.is_dry_run:
             raise RuntimeError(
@@ -735,6 +750,10 @@ class PaperTradingRunner:
         self._network_offline: bool = False
         self._last_scan_at: datetime | None = None
         self._last_scan_decisions: dict[str, str] = {}
+        self._started_at_utc: datetime = utc_now()
+        self._last_regime_by_symbol: dict[str, tuple[str, int]] = {}
+        self._last_signal_time_by_asset_dir: dict[str, dict[SignalDirection, datetime]] = {}
+        self._last_golden_result: tuple[bool | None, str] = (None, "")
 
         data_dir = self.project_root / config.settings.app.data_dir
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -804,6 +823,18 @@ class PaperTradingRunner:
         )
 
         self.telegram_store = TelegramStateStore(db_path=data_dir / "telegram_state.db")
+        self.observability_db_path = (
+            Path(observability_db_path)
+            if observability_db_path is not None
+            else (data_dir / "observability.db")
+        )
+        self.obs_store = ObservabilityStore(db_path=self.observability_db_path)
+        self.alert_dispatcher = TieredAlertDispatcher(cooldown_minutes=60)
+        self.fingerprint = build_fingerprint(
+            config.strategy.model_dump() if hasattr(config.strategy, "model_dump") else str(config.strategy),
+            repo_dir=self.project_root,
+        )
+
         self.watchdog = BotWatchdog(
             store=self.telegram_store,
             cfg=config.settings.monitoring,
@@ -833,6 +864,7 @@ class PaperTradingRunner:
             positions_provider=lambda: self.paper_store.get_open_positions(),
             paper_report_provider=lambda: self.paper_broker.get_performance_summary(),
             latest_scan_provider=lambda: (self._last_scan_at, dict(self._last_scan_decisions)),
+            pulse_provider=lambda: self.build_pulse_card_html(now_utc=utc_now()),
         )
 
     def _can_send_telegram(self) -> bool:
@@ -860,6 +892,92 @@ class PaperTradingRunner:
             logger.warning("Telegram komut kontrolü hatası: {}", exc)
             return 0
 
+    def _get_process_ram_mb(self) -> float | None:
+        status_p = Path("/proc/self/status")
+        if not status_p.exists():
+            return None
+        try:
+            for line in status_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(float(parts[1]) / 1024.0, 1)
+        except OSError:
+            return None
+        return None
+
+    def _run_daily_golden_check(self) -> tuple[bool | None, str]:
+        golden_p = self.project_root / "tests" / "fixtures" / "golden_sample.json.gz"
+        if not golden_p.exists():
+            self._last_golden_result = (None, "(fixture yok)")
+            return self._last_golden_result
+        try:
+            res = verify_golden_sample(fixture_path=golden_p, config=self.config)
+            if res.passed:
+                note = f"({res.asset} {res.actual_direction} {res.actual_score:.2f})"
+            else:
+                note = f"({res.asset}: {'; '.join(res.diffs[:2])})"
+            self._last_golden_result = (res.passed, note)
+            return self._last_golden_result
+        except Exception as exc:  # noqa: BLE001
+            self._last_golden_result = (False, f"(hata: {str(exc)[:80]})")
+            return self._last_golden_result
+
+    def _compute_poisson_check(self, now_utc: datetime):
+        ref = ensure_utc(now_utc)
+        hours_since = max(0.0, (ref - self._started_at_utc).total_seconds() / 3600.0)
+        signals_24h = 0
+        try:
+            recent = self.telegram_store.get_recent_sent_signals(limit=25)
+            cutoff_ms = int((ref - timedelta(hours=24)).timestamp() * 1000)
+            sent_ms_list: list[int] = []
+            for rec in recent:
+                ms_val = getattr(rec, "sent_at_ms", None)
+                if ms_val is None and isinstance(rec, dict):
+                    ms_val = rec.get("sent_at_ms")
+                if ms_val is not None:
+                    iv = int(ms_val)
+                    sent_ms_list.append(iv)
+                    if iv >= cutoff_ms:
+                        signals_24h += 1
+            if sent_ms_list:
+                latest_dt = _obs_ms_to_utc(max(sent_ms_list))
+                hours_since = max(0.0, (ref - latest_dt).total_seconds() / 3600.0)
+        except Exception:  # noqa: BLE001
+            pass
+        return evaluate_poisson_signal_rate(
+            hours_since_last_signal=hours_since,
+            expected_monthly_signals=7.5,
+            signals_last_24h=signals_24h,
+        )
+
+    def build_pulse_card_html(
+        self,
+        now_utc: datetime | None = None,
+        stale_warnings: list[str] | None = None,
+        run_golden: bool = False,
+    ) -> str:
+        ref = utc_now() if now_utc is None else ensure_utc(now_utc)
+        if run_golden or self._last_golden_result[0] is None:
+            golden_ok, golden_note = self._run_daily_golden_check()
+        else:
+            golden_ok, golden_note = self._last_golden_result
+        metrics = collect_pulse_metrics(db_path=self.observability_db_path, now_utc=ref, lookback_hours=24)
+        p_chk = self._compute_poisson_check(ref)
+        ks_active, _ = is_kill_switch_active(self.kill_switch_path)
+        return build_daily_pulse_html(
+            now_utc=ref,
+            metrics=metrics,
+            poisson_check=p_chk,
+            golden_passed=golden_ok,
+            golden_note=golden_note,
+            git_sha=self.fingerprint.git_sha,
+            config_hash=self.fingerprint.config_hash,
+            kill_switch_active=ks_active,
+            ram_mb=self._get_process_ram_mb(),
+            stale_warnings=stale_warnings,
+        )
+
     def _run_watchdog_and_daily_report(
         self,
         ref_utc: datetime,
@@ -867,13 +985,34 @@ class PaperTradingRunner:
         kill_switch_active: bool,
     ) -> tuple[bool, int]:
         """Veri tazeliğini kontrol eder ve zamanı geldiyse günlük UTC özetini gönderir."""
-        stale_warnings = self.watchdog.check_data_freshness(
-            latest_15m_by_asset=latest_15m_map,
-            profiles=self.config.assets.assets,
-            now_utc=ref_utc,
-        )
-        for warn in stale_warnings:
-            logger.warning("WATCHDOG VERİ UYARISI | {}", warn)
+        stale_warnings: list[str] = []
+        for a_name, prof in self.config.assets.assets.items():
+            if not prof.enabled:
+                continue
+            df_15 = latest_15m_map.get(a_name)
+            if df_15 is None or df_15.empty:
+                stale_warnings.append(f"{a_name}: 15m verisi eksik.")
+                continue
+            last_end = _obs_ms_to_utc(int(df_15["close_time_ms"].iloc[-1]))
+            sess = evaluate_session_and_freshness(
+                symbol=prof.symbol,
+                asset_class=prof.asset_class,
+                now_utc=ref_utc,
+                last_closed_candle_end_utc=last_end,
+            )
+            if sess.should_alert_stale:
+                w_txt = f"{a_name} ({prof.symbol}): {sess.reason}"
+                stale_warnings.append(w_txt)
+                logger.warning("WATCHDOG BAYAT VERI | {}", w_txt)
+                alert = AlertMessage(
+                    key=f"stale_{prof.symbol}",
+                    severity="WARN",
+                    title=f"Bayat Veri: {a_name}",
+                    body=sess.reason,
+                    created_at_utc=ref_utc,
+                )
+                if self.config.settings.monitoring.enable_watchdog_alerts and self.alert_dispatcher.submit(alert):
+                    self._safe_send_telegram(format_immediate_alert_html(alert))
 
         daily_sent = False
         if self.watchdog.should_send_daily_summary(ref_utc):
@@ -890,6 +1029,38 @@ class PaperTradingRunner:
             )
             self._safe_send_telegram(summary_html)
             self.watchdog.mark_daily_summary_sent(ref_utc)
+            try:
+                pulse_html = self.build_pulse_card_html(
+                    now_utc=ref_utc,
+                    stale_warnings=stale_warnings,
+                    run_golden=True,
+                )
+                self._safe_send_telegram(pulse_html)
+                g_ok, g_note = self._last_golden_result
+                if g_ok is False:
+                    g_alert = AlertMessage(
+                        key="golden_fail",
+                        severity="CRIT",
+                        title="Altin Ornek Regresyonu",
+                        body=f"Gunluk altin ornek dogrulamasi basarisiz: {g_note}",
+                        created_at_utc=ref_utc,
+                    )
+                    if self.alert_dispatcher.submit(g_alert):
+                        self._safe_send_telegram(format_immediate_alert_html(g_alert))
+                p_chk = self._compute_poisson_check(ref_utc)
+                if p_chk.severity in ("WARN", "CRIT"):
+                    p_alert = AlertMessage(
+                        key=f"poisson_{p_chk.severity}",
+                        severity=p_chk.severity,
+                        title="Poisson Sinyal Hizi Anomalisi",
+                        body=p_chk.summary,
+                        created_at_utc=ref_utc,
+                    )
+                    if self.alert_dispatcher.submit(p_alert):
+                        self._safe_send_telegram(format_immediate_alert_html(p_alert))
+                self.obs_store.prune_old_records(gate_days=30, now_utc=ref_utc)
+            except Exception as obs_exc:  # noqa: BLE001
+                logger.warning("Gunluk Nabiz Karti hatasi (ana akis korundu): {}", obs_exc)
             daily_sent = True
             logger.info("Günlük otomatik UTC performans özeti gönderildi/kaydedildi.")
 
@@ -1062,6 +1233,7 @@ class PaperTradingRunner:
         pending_placed_count = 0
         current_decisions: dict[str, str] = {}
         actionable_candidates = []
+        cycle_observations = []
 
         for asset_name, frames in frames_by_asset.items():
             profile = self.config.assets.assets[asset_name]
@@ -1088,6 +1260,16 @@ class PaperTradingRunner:
                 current_decisions[asset_name] = "Üst zaman dilimi kapanış hizası bekleniyor"
                 continue
 
+            sess_assessment = evaluate_session_and_freshness(
+                symbol=profile.symbol,
+                asset_class=profile.asset_class,
+                now_utc=ref_utc,
+                last_closed_candle_end_utc=_obs_ms_to_utc(entry_close_ms),
+                prev_close=float(prev_15m["close"]) if pd.notna(prev_15m.get("close")) else None,
+                curr_open=float(row_15m["open"]) if pd.notna(row_15m.get("open")) else None,
+                atr=float(row_15m["atr"]) if pd.notna(row_15m.get("atr")) else None,
+            )
+
             articles = self.news_cache.get_recent_articles(
                 asset=asset_name,
                 now_utc=ref_utc,
@@ -1112,7 +1294,37 @@ class PaperTradingRunner:
                 row_15m=row_15m,
                 prev_15m=prev_15m,
                 external_veto_reasons=external_vetoes if external_vetoes else None,
+                last_signal_time_by_dir=self._last_signal_time_by_asset_dir.get(asset_name),
             )
+
+            try:
+                prev_reg, prev_bars = self._last_regime_by_symbol.get(profile.symbol, ("UNKNOWN", 0))
+                default_min_sc = getattr(self.config.strategy.thresholds, "min_score", getattr(self.config.strategy.thresholds, "min_signal_score", 70.0))
+                min_sc = float(profile.min_score_override if profile.min_score_override is not None else default_min_sc)
+                obs = extract_cycle_observation(
+                    sig=sig,
+                    row_15m=row_15m,
+                    row_1h=frames["1h"].iloc[pos_1h],
+                    row_4h=frames["4h"].iloc[pos_4h],
+                    session_assessment=sess_assessment,
+                    external_veto_reasons=external_vetoes if external_vetoes else None,
+                    min_score_threshold=min_sc,
+                    fingerprint=self.fingerprint,
+                    prev_regime_label=prev_reg,
+                    prev_bars_in_regime=prev_bars,
+                )
+                self._last_regime_by_symbol[profile.symbol] = (
+                    obs.regime.regime_label,
+                    obs.regime.bars_in_regime,
+                )
+                cycle_observations.append(obs)
+            except Exception as obs_exc:  # noqa: BLE001
+                logger.warning("{} gozlem kaydi atlandi: {}", asset_name, obs_exc)
+
+            if not sess_assessment.allow_new_entries:
+                logger.info("{:<5} | Seans/Veri engeli: {}", asset_name, sess_assessment.reason)
+                current_decisions[asset_name] = f"SEANS/VERI ENGELI ({sess_assessment.session_state})"
+                continue
 
             if not sig.is_actionable:
                 reason_txt = sig.veto_reasons[0] if sig.veto_reasons else "NO_TRADE"
@@ -1144,6 +1356,14 @@ class PaperTradingRunner:
             actionable_candidates.append((asset_name, profile, sig, assessment, candle_open_ms))
 
         # Deterministik yüksek skor önceliği (BacktestEngine ile birebir)
+        if cycle_observations:
+            try:
+                with self.obs_store.batch():
+                    for obs_item in cycle_observations:
+                        record_cycle_observation(self.obs_store, obs_item)
+            except Exception as obs_exc:  # noqa: BLE001
+                logger.warning("Observability batch yazimi atlandi: {}", obs_exc)
+
         actionable_candidates.sort(key=lambda item: (-item[2].score, item[0]))
 
         for asset_name, profile, sig, assessment, candle_open_ms in actionable_candidates:
@@ -1221,6 +1441,9 @@ class PaperTradingRunner:
                     telegram_message_id=msg_id,
                     sent_at_utc=ref_utc,
                 )
+                self._last_signal_time_by_asset_dir.setdefault(asset_name, {})[sig.direction] = (
+                    sig.generated_at_utc or ref_utc
+                )
                 sent_count += 1
             else:
                 decision = self.risk_manager.evaluate(
@@ -1277,6 +1500,9 @@ class PaperTradingRunner:
                     signal=decision.signal,
                     telegram_message_id=msg_id,
                     sent_at_utc=ref_utc,
+                )
+                self._last_signal_time_by_asset_dir.setdefault(asset_name, {})[sig.direction] = (
+                    sig.generated_at_utc or ref_utc
                 )
                 sent_count += 1
 

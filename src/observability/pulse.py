@@ -129,7 +129,7 @@ class TieredAlertDispatcher:
 
 
 def format_immediate_alert_html(alert: AlertMessage) -> str:
-    icon = "🚨" if alert.severity == "CRIT" else "⚠️"
+    icon = "\U0001f6a8" if alert.severity == "CRIT" else "\u26a0\ufe0f"
     ts_txt = _ensure_utc(alert.created_at_utc).strftime("%Y-%m-%d %H:%M UTC")
     return (
         f"{icon} <b>[{alert.severity}] {html.escape(alert.title)}</b>\n"
@@ -253,23 +253,23 @@ def build_daily_pulse_html(
     """Günlük Telegram 'Nabız' (Pulse) kartını HTML biçiminde üretir."""
     now = _ensure_utc(now_utc)
     lines: list[str] = [
-        f"🫀 <b>GÜNLÜK NABIZ KARTI</b> ({now.strftime('%Y-%m-%d %H:%M UTC')})",
+        f"\U0001fac0 <b>G\u00dcNL\u00dcK NABIZ KARTI</b> ({now.strftime('%Y-%m-%d %H:%M UTC')})",
         "",
         "<b>1. Sistem Vitals</b>",
         f"• Sürüm: <code>{html.escape(git_sha)}</code> | Config: <code>{html.escape(config_hash)}</code>",
-        f"• Kill Switch: {'🔴 AKTİF' if kill_switch_active else '🟢 KAPALI'} | Obs DB: {metrics.get('db_size_kb', 0.0)} KB"
+        f"• Kill Switch: {'\U0001f534 AKT\u0130F' if kill_switch_active else '\U0001f7e2 KAPALI'} | Obs DB: {metrics.get('db_size_kb', 0.0)} KB"
         + (f" | RAM: {ram_mb:.0f} MB" if ram_mb is not None else ""),
     ]
 
     if golden_passed is True:
-        lines.append(f"• Altın Örnek: ✅ PASS {html.escape(golden_note)}".strip())
+        lines.append(f"• Alt\u0131n \u00d6rnek: \u2705 PASS {html.escape(golden_note)}".strip())
     elif golden_passed is False:
-        lines.append(f"• Altın Örnek: 🚨 FAIL {html.escape(golden_note)}".strip())
+        lines.append(f"• Alt\u0131n \u00d6rnek: \U0001f6a8 FAIL {html.escape(golden_note)}".strip())
     else:
-        lines.append("• Altın Örnek: ⚪ Çalıştırılmadı")
+        lines.append("• Alt\u0131n \u00d6rnek: \u26aa \u00c7al\u0131\u015ft\u0131r\u0131lmad\u0131")
 
     if stale_warnings:
-        lines.append(f"• Veri Uyarısı: ⚠️ {html.escape('; '.join(stale_warnings[:3]))}")
+        lines.append(f"• Veri Uyar\u0131s\u0131: \u26a0\ufe0f {html.escape('; '.join(stale_warnings[:3]))}")
 
     lines.append("")
     lines.append("<b>2. Piyasa Rejimi (Son Kapanış)</b>")
@@ -311,7 +311,7 @@ def build_daily_pulse_html(
 
     sh = metrics.get("shadow_summary") or {}
     avg_r_txt = f"{sh['avg_net_r']:+.2f}R" if sh.get("avg_net_r") is not None else "—"
-    p_icon = "🟢" if poisson_check.severity == "INFO" else ("⚠️" if poisson_check.severity == "WARN" else "🚨")
+    p_icon = "\U0001f7e2" if poisson_check.severity == "INFO" else ("\u26a0\ufe0f" if poisson_check.severity == "WARN" else "\U0001f6a8")
     lines.extend(
         [
             "",
