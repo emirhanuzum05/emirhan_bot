@@ -722,7 +722,7 @@ def test_runner_executes_cycle_notifies_once_and_respects_kill_switch(tmp_path: 
         assert sum1.opened_positions_count == 1
         assert sum1.signals_sent_count == 1
         assert sum1.daily_summary_sent is True
-        assert len(sent_messages) == 2
+        assert len(sent_messages) == 3  # Gunluk Ozet + Gunluk Nabiz Karti + Sinyal
         assert any("LONG SİNYALİ" in m for m in sent_messages)
         assert any("Günlük Sistem" in m for m in sent_messages)
         assert len(runner.paper_store.get_open_positions()) == 1
@@ -731,7 +731,7 @@ def test_runner_executes_cycle_notifies_once_and_respects_kill_switch(tmp_path: 
         assert sum2.opened_positions_count == 0
         assert sum2.signals_sent_count == 0
         assert sum2.daily_summary_sent is False
-        assert len(sent_messages) == 2
+        assert len(sent_messages) == 3  # Gunluk Ozet + Gunluk Nabiz Karti + Sinyal
 
     activate_kill_switch(runner.kill_switch_path, reason="Test kill")
     sum3 = runner.run_once(now_utc=last_candle_dt + timedelta(minutes=31))
