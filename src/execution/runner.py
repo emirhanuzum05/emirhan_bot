@@ -698,6 +698,17 @@ from src.observability.shadow_ledger import (
 )
 from src.strategy.regime_hysteresis import classify_latest_regime
 
+from src.data.data_hub import DataHub
+from src.observability.schemas import ShadowTrade
+from src.observability.shadow_ledger import default_cost_bps
+from src.risk.portfolio_coordinator import (
+    OpenPositionSnapshot,
+    PortfolioCoordinator,
+    PortfolioRiskState,
+)
+from src.strategy.base import StrategyContext, StrategyRegistry
+from src.strategy.mean_reversion_4h import CryptoMeanReversion4hStrategy
+
 DEFAULT_SYMBOL_RULES: dict[str, SymbolTradingRules] = {
     "BTC": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=50.0, tick_size=0.1),
     "ETH": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=20.0, tick_size=0.01),
@@ -841,6 +852,10 @@ class PaperTradingRunner:
         )
         self.obs_store = ObservabilityStore(db_path=self.observability_db_path)
         self.shadow_ledger = ShadowLedger(self.obs_store)
+        self.data_hub = DataHub(storage=self.market_storage)
+        self.strategy_registry = StrategyRegistry()
+        self.strategy_registry.register(CryptoMeanReversion4hStrategy())
+        self.portfolio_coordinator = PortfolioCoordinator()
         self.cursor_store = CandleCursorStore(db_path=self.observability_db_path)
         self.healthcheck = (
             HealthcheckPinger(ping_url=healthcheck_url)
@@ -996,6 +1011,146 @@ class PaperTradingRunner:
             ram_mb=self._get_process_ram_mb(),
             stale_warnings=stale_warnings,
         )
+
+    def _evaluate_challengers_shadow(
+        self,
+        *,
+        ref_utc: datetime,
+        frames_by_asset: dict[str, dict[str, pd.DataFrame]],
+        ks_active: bool,
+    ) -> list[ShadowTrade]:
+        """Kayitli challenger stratejileri (orn. mean_rev_4h_v1) DataHub + Coordinator uzerinden golge modda yurutur."""
+        if not frames_by_asset:
+            return []
+
+        self.data_hub.clear()
+        as_of_ms = int(ensure_utc(ref_utc).timestamp() * 1000)
+        asset_cls_by_sym: dict[str, str] = {}
+        challenger_intents = []
+
+        for asset_name, frames in frames_by_asset.items():
+            prof = self.config.assets.assets.get(asset_name)
+            if prof is None or not prof.enabled:
+                continue
+            sym = prof.symbol.upper()
+            asset_cls_by_sym[sym] = prof.asset_class
+
+            for tf_key in ("15m", "1h", "4h"):
+                df_tf = frames.get(tf_key)
+                if df_tf is not None and not df_tf.empty:
+                    self.data_hub.put_ohlcv(sym, tf_key, df_tf)
+
+            closed_4h = self.data_hub.get_closed(sym, "4h", as_of_ms=as_of_ms, limit=240)
+            if closed_4h.empty:
+                continue
+
+            hyst_4h = classify_latest_regime(closed_4h, tail_bars=240)
+            ctx = StrategyContext(
+                asset=asset_name,
+                symbol=sym,
+                asset_class=prof.asset_class,
+                as_of_ms=as_of_ms,
+                now_utc=ensure_utc(ref_utc),
+                regime_label=hyst_4h.regime_label,
+                squeeze_active=hyst_4h.squeeze_active,
+            )
+            challenger_intents.extend(self.strategy_registry.evaluate_all(self.data_hub, ctx))
+
+        if not challenger_intents:
+            return []
+
+        open_snaps: list[OpenPositionSnapshot] = []
+        try:
+            for pos in self.paper_store.get_open_positions():
+                p_asset = str(getattr(pos, "asset", ""))
+                p_prof = self.config.assets.assets.get(p_asset)
+                p_sym = str(getattr(pos, "symbol", "") or (p_prof.symbol if p_prof else p_asset)).upper()
+                p_cls = p_prof.asset_class if p_prof else "crypto"
+                raw_dir = getattr(pos, "direction", "LONG")
+                p_dir = str(getattr(raw_dir, "value", raw_dir)).upper()
+                if p_dir not in ("LONG", "SHORT"):
+                    continue
+                open_snaps.append(
+                    OpenPositionSnapshot(
+                        asset=p_asset,
+                        symbol=p_sym,
+                        asset_class=p_cls,
+                        direction=p_dir,  # type: ignore[arg-type]
+                        strategy_id=str(getattr(pos, "strategy_id", "swing_v1")),
+                        risk_r=1.0,
+                    )
+                )
+        except Exception as pos_exc:  # noqa: BLE001
+            logger.debug("Challenger coordinator acik pozisyon ozeti atlandi: {}", pos_exc)
+
+        risk_state = PortfolioRiskState(
+            open_positions=tuple(open_snaps),
+            kill_switch_active=ks_active,
+        )
+        decisions = self.portfolio_coordinator.coordinate(
+            challenger_intents,
+            risk_state,
+            asset_class_by_symbol=asset_cls_by_sym,
+        )
+
+        out_shadows: list[ShadowTrade] = []
+        for dec in decisions:
+            if not dec.approved:
+                logger.debug(
+                    "CHALLENGER GOLGE RED | {} {} ({}) | {}",
+                    dec.intent.strategy_id,
+                    dec.intent.symbol,
+                    dec.intent.direction,
+                    "; ".join(dec.rejection_reasons),
+                )
+                continue
+
+            it = dec.intent
+            atr_val = float(it.metadata.get("atr_4h") or (abs(it.entry_price - it.stop_loss) / 2.0))
+            if atr_val <= 0:
+                continue
+            cls_name = asset_cls_by_sym.get(it.symbol.upper(), "crypto")
+            eff_cost = 6.0 if (it.order_type == "LIMIT" and cls_name == "crypto") else default_cost_bps(it.symbol)
+            cost_to_atr = round((it.entry_price * (eff_cost / 10_000.0)) / atr_val, 6)
+            candle_dt = (
+                _obs_ms_to_utc(it.candle_open_ms)
+                if it.candle_open_ms > 0
+                else ensure_utc(ref_utc)
+            )
+            out_shadows.append(
+                ShadowTrade(
+                    candle_ts_utc=candle_dt,
+                    symbol=it.symbol.upper(),
+                    timeframe=it.timeframe,
+                    strategy_id=it.strategy_id,
+                    variant_id=it.variant_id,
+                    source_type="challenger",
+                    direction=it.direction,
+                    entry_price=it.entry_price,
+                    sl_price=it.stop_loss,
+                    tp_price=it.tp1,
+                    max_bars=it.max_hold_bars,
+                    atr_at_entry=atr_val,
+                    cost_bps=eff_cost,
+                    status="OPEN",
+                    cost_to_atr=cost_to_atr,
+                    regime_label=it.regime_label,
+                    git_sha=self.fingerprint.git_sha,
+                    config_hash=self.fingerprint.config_hash,
+                )
+            )
+            logger.info(
+                "CHALLENGER GOLGE ACILIS | {}/{} {} {} | Giris={:.4f} SL={:.4f} TP={:.4f} Skor={:.1f}",
+                it.strategy_id,
+                it.variant_id,
+                it.symbol,
+                it.direction,
+                it.entry_price,
+                it.stop_loss,
+                it.tp1,
+                it.score,
+            )
+        return out_shadows
 
     def build_shadow_report_html(self) -> str:
         """Telegram /golge komutu icin golge defteri ve filtre katki karti uretir."""
@@ -1259,6 +1414,13 @@ class PaperTradingRunner:
                 if a in self.config.assets.assets
             }
             settled_shadows = self.shadow_ledger.settle_open_trades(ohlcv_by_sym, timeframe="15m")
+            ohlcv_4h_by_sym = {
+                self.config.assets.assets[a].symbol.upper(): fr['4h']
+                for a, fr in frames_by_asset.items()
+                if a in self.config.assets.assets and '4h' in fr
+            }
+            settled_4h = self.shadow_ledger.settle_open_trades(ohlcv_4h_by_sym, timeframe="4h")
+            settled_shadows = list(settled_shadows) + list(settled_4h)
             if settled_shadows:
                 logger.info("GOLGE DEFTERI | {} acik golge islem sonuclandi.", len(settled_shadows))
         except Exception as sh_exc:  # noqa: BLE001
@@ -1472,7 +1634,17 @@ class PaperTradingRunner:
             actionable_candidates.append((asset_name, profile, sig, assessment, candle_open_ms))
 
         # Deterministik yüksek skor önceliği (BacktestEngine ile birebir)
-        if cycle_observations:
+        try:
+            challenger_shadows = self._evaluate_challengers_shadow(
+                ref_utc=ref_utc,
+                frames_by_asset=frames_by_asset,
+                ks_active=ks_active,
+            )
+            shadow_candidates.extend(challenger_shadows)
+        except Exception as ch_exc:  # noqa: BLE001
+            logger.warning("Challenger golge strateji taramasi atlandi: {}", ch_exc)
+
+        if cycle_observations or shadow_candidates:
             try:
                 with self.obs_store.batch():
                     for obs_item in cycle_observations:
