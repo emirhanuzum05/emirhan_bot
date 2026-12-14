@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import hmac
 from dataclasses import dataclass
@@ -26,6 +26,8 @@ READ_ONLY_COMMANDS = frozenset(
         "/news",
         "/nabiz",
         "/pulse",
+        "/golge",
+        "/shadow",
     }
 )
 

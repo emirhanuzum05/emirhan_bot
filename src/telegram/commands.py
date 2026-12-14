@@ -228,6 +228,7 @@ class TelegramCommandRouter:
         paper_report_provider: Callable[[], dict[str, Any] | None] | None = None,
         latest_scan_provider: Callable[[], tuple[datetime | None, dict[str, str]]] | None = None,
         pulse_provider: Callable[[], str] | None = None,
+        shadow_provider: Callable[[], str] | None = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -239,6 +240,7 @@ class TelegramCommandRouter:
         self.paper_report_provider = paper_report_provider
         self.latest_scan_provider = latest_scan_provider
         self.pulse_provider = pulse_provider
+        self.shadow_provider = shadow_provider
         self.access_guard = TelegramAccessGuard(
             allowed_chat_ids=config.env.telegram_chat_id,
             mutation_cooldown_seconds=10,
@@ -265,6 +267,7 @@ class TelegramCommandRouter:
                 "• <code>/durum</code> — Sistem, sanal bakiye ve Kill Switch durumu\n"
                 "• <code>/tara</code> — 4 varlığın son 15m piyasa tarama kararları\n"
                 "\u2022 <code>/nabiz</code> \u2014 Kap\u0131 hunisi, near-miss, rejim ve sistem nab\u0131z kart\u0131\n"
+                "\u2022 <code>/golge</code> \u2014 G\u00f6lge defteri ve filtre katk\u0131 analizi\n"
                 "• <code>/pozisyonlar</code> — Açık paper pozisyonlar ve anlık PnL\n"
                 "• <code>/rapor</code> — Kümülatif paper trading performans özeti\n"
                 "• <code>/sinyaller</code> — Son gönderilen sinyallerin özeti\n"
@@ -308,6 +311,11 @@ class TelegramCommandRouter:
             for asset, status_txt in decisions.items():
                 lines.append(f"• <b>{html.escape(asset)}:</b> {html.escape(status_txt)}")
             return "\n".join(lines)
+
+        if cmd in ("/golge", "/shadow"):
+            if self.shadow_provider is None:
+                return "<b>\U0001f47b G\u00f6lge Defteri</b>\nG\u00f6lge defteri sa\u011flay\u0131c\u0131s\u0131 ba\u011fl\u0131 de\u011fil."
+            return self.shadow_provider()
 
         if cmd in ("/nabiz", "/pulse"):
             if self.pulse_provider is None:

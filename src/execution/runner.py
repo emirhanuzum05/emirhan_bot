@@ -690,6 +690,14 @@ from src.observability.pulse import (
 
 from src.observability.resilience import CandleCursorStore, HealthcheckPinger
 
+from src.observability.funnel import CycleObservation
+from src.observability.shadow_ledger import (
+    ShadowLedger,
+    build_shadow_from_near_miss,
+    build_shadow_from_signal,
+)
+from src.strategy.regime_hysteresis import classify_latest_regime
+
 DEFAULT_SYMBOL_RULES: dict[str, SymbolTradingRules] = {
     "BTC": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=50.0, tick_size=0.1),
     "ETH": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=20.0, tick_size=0.01),
@@ -832,6 +840,7 @@ class PaperTradingRunner:
             else (data_dir / "observability.db")
         )
         self.obs_store = ObservabilityStore(db_path=self.observability_db_path)
+        self.shadow_ledger = ShadowLedger(self.obs_store)
         self.cursor_store = CandleCursorStore(db_path=self.observability_db_path)
         self.healthcheck = (
             HealthcheckPinger(ping_url=healthcheck_url)
@@ -874,6 +883,7 @@ class PaperTradingRunner:
             paper_report_provider=lambda: self.paper_broker.get_performance_summary(),
             latest_scan_provider=lambda: (self._last_scan_at, dict(self._last_scan_decisions)),
             pulse_provider=lambda: self.build_pulse_card_html(now_utc=utc_now()),
+            shadow_provider=lambda: self.build_shadow_report_html(),
         )
 
     def _can_send_telegram(self) -> bool:
@@ -986,6 +996,42 @@ class PaperTradingRunner:
             ram_mb=self._get_process_ram_mb(),
             stale_warnings=stale_warnings,
         )
+
+    def build_shadow_report_html(self) -> str:
+        """Telegram /golge komutu icin golge defteri ve filtre katki karti uretir."""
+        open_trades = self.shadow_ledger.get_open_trades()
+        perf_rows = self.shadow_ledger.get_performance_summary()
+        attrib_rows = self.shadow_ledger.get_filter_attribution(min_samples=3)
+
+        lines = [
+            "\U0001f47b <b>G\u00d6LGE DEFTER\u0130 &amp; F\u0130LTRE KATKISI</b>",
+            f"\u2022 A\u00e7\u0131k G\u00f6lge \u0130\u015flem: <b>{len(open_trades)}</b>",
+            "",
+            "<b>1. Strateji / Varyant \u00d6zeti (Kapal\u0131)</b>",
+        ]
+        if perf_rows:
+            for r in perf_rows[:5]:
+                pf_txt = f" | PF {r['profit_factor']:.2f}" if r.get("profit_factor") is not None else ""
+                lines.append(
+                    f"\u2022 <code>{html.escape(str(r['strategy_id']))}/{html.escape(str(r['variant_id']))}</code> "
+                    f"({html.escape(str(r['source_type']))}): n={r['n_closed']} | WR %{r['win_rate_pct']} "
+                    f"| Ort {r['avg_net_r']:+.2f}R{pf_txt}"
+                )
+        else:
+            lines.append("\u2022 Hen\u00fcz sonu\u00e7lanan g\u00f6lge i\u015flem yok.")
+
+        lines.append("")
+        lines.append("<b>2. Filtre Katk\u0131 Analizi (Near-Miss)</b>")
+        if attrib_rows:
+            for a in attrib_rows[:5]:
+                lines.append(
+                    f"\u2022 <code>{html.escape(str(a['blocking_gate']))}</code>: "
+                    f"n={a['n_closed']} | Ort {a['avg_net_r']:+.2f}R | {html.escape(str(a['filter_verdict']))}"
+                )
+        else:
+            lines.append("\u2022 Hen\u00fcz yeterli kapal\u0131 near-miss verisi yok.")
+
+        return "\n".join(lines)
 
     def _run_watchdog_and_daily_report(
         self,
@@ -1205,6 +1251,19 @@ class PaperTradingRunner:
                 self._safe_send_telegram(msg_html)
 
         # 5. Watchdog veri kontrolü ve günlük UTC rapor kontrolü
+        # 4c. Acik golge islemleri yeni kapanmis 15m mumlariyla sonuclandir
+        try:
+            ohlcv_by_sym = {
+                self.config.assets.assets[a].symbol.upper(): df
+                for a, df in latest_15m_map.items()
+                if a in self.config.assets.assets
+            }
+            settled_shadows = self.shadow_ledger.settle_open_trades(ohlcv_by_sym, timeframe="15m")
+            if settled_shadows:
+                logger.info("GOLGE DEFTERI | {} acik golge islem sonuclandi.", len(settled_shadows))
+        except Exception as sh_exc:  # noqa: BLE001
+            logger.warning("Golge defteri sonuclandirma atlandi: {}", sh_exc)
+
         daily_sent, stale_count = self._run_watchdog_and_daily_report(
             ref_utc=ref_utc,
             latest_15m_map=latest_15m_map,
@@ -1243,6 +1302,7 @@ class PaperTradingRunner:
         current_decisions: dict[str, str] = {}
         actionable_candidates = []
         cycle_observations = []
+        shadow_candidates = []
         processed_cursors: list[tuple[str, str, int]] = []
 
         for asset_name, frames in frames_by_asset.items():
@@ -1331,6 +1391,47 @@ class PaperTradingRunner:
                     obs.regime.regime_label,
                     obs.regime.bars_in_regime,
                 )
+                try:
+                    hyst = classify_latest_regime(frames["1h"].iloc[: pos_1h + 1], htf_slope=obs.regime.htf_slope, tail_bars=240)
+                    enriched_raw = dict(obs.regime.raw_metrics or {})
+                    enriched_raw["hyst_regime_1h"] = hyst.regime_label
+                    enriched_raw["squeeze_active"] = hyst.squeeze_active
+                    enriched_reg = obs.regime.model_copy(
+                        update={
+                            'vol_pct': hyst.vol_pct,
+                            'bb_width_pct': hyst.bb_width_pct,
+                            'raw_metrics': enriched_raw,
+                        }
+                    )
+                    obs = CycleObservation(
+                        gates=obs.gates,
+                        near_miss=obs.near_miss,
+                        regime=enriched_reg,
+                        decision=obs.decision,
+                    )
+                except Exception as reg_exc:  # noqa: BLE001
+                    logger.debug("{} histerezis rejim zenginlestirme atlandi: {}", asset_name, reg_exc)
+
+                if obs.near_miss is not None:
+                    sh_nm = build_shadow_from_near_miss(
+                        obs.near_miss,
+                        regime_label=obs.regime.regime_label,
+                        fingerprint=self.fingerprint,
+                    )
+                    if sh_nm is not None:
+                        shadow_candidates.append(sh_nm)
+                elif sig.is_actionable and sess_assessment.allow_new_entries:
+                    atr_15 = float(row_15m["atr"]) if pd.notna(row_15m.get("atr")) else 0.0
+                    if atr_15 > 0:
+                        sh_sig = build_shadow_from_signal(
+                            sig,
+                            atr_at_entry=atr_15,
+                            regime_label=obs.regime.regime_label,
+                            fingerprint=self.fingerprint,
+                        )
+                        if sh_sig is not None:
+                            shadow_candidates.append(sh_sig)
+
                 cycle_observations.append(obs)
                 processed_cursors.append((asset_name, "15m", candle_open_ms))
             except Exception as obs_exc:  # noqa: BLE001
@@ -1376,6 +1477,8 @@ class PaperTradingRunner:
                 with self.obs_store.batch():
                     for obs_item in cycle_observations:
                         record_cycle_observation(self.obs_store, obs_item)
+                    for sh_item in shadow_candidates:
+                        self.shadow_ledger.register(sh_item)
             except Exception as obs_exc:  # noqa: BLE001
                 logger.warning("Observability batch yazimi atlandi: {}", obs_exc)
 
