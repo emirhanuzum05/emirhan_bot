@@ -1078,6 +1078,9 @@ class BacktestConfig:
     trailing_atr_mult_after_tp1: float = 0.0
     entry_order_type: Literal["market", "limit"] = "market"
     limit_expiry_bars_15m: int = 4
+    require_limit_trade_through: bool = False
+    limit_trade_through_bps: float = 1.0
+    allow_limit_gap_taker_fill: bool = True
     max_holding_bars_15m: int = 192
     warmup_bars_15m: int = 210
     costs: CostModelConfig = field(default_factory=CostModelConfig)
@@ -1676,7 +1679,18 @@ class BacktestEngine:
                         pending_limits.pop(asset_key, None)
                         continue
 
-                    if is_long and b_open > lim_px and b_low <= lim_px:
+                    tt_bps = max(0.0, float(self.cfg.limit_trade_through_bps)) / 10_000.0
+                    long_maker_hit = (
+                        (b_open > lim_px and b_low < lim_px * (1.0 - tt_bps))
+                        if self.cfg.require_limit_trade_through
+                        else (b_open > lim_px and b_low <= lim_px)
+                    )
+                    short_maker_hit = (
+                        (b_open < lim_px and b_high > lim_px * (1.0 + tt_bps))
+                        if self.cfg.require_limit_trade_through
+                        else (b_open < lim_px and b_high >= lim_px)
+                    )
+                    if is_long and long_maker_hit:
                         pending_limits.pop(asset_key, None)
                         _try_open_position(
                             sig=sig,
@@ -1688,7 +1702,7 @@ class BacktestEngine:
                             bar_open_utc=bar_open_utc,
                             ts_ms=ts_ms,
                         )
-                    elif (not is_long) and b_open < lim_px and b_high >= lim_px:
+                    elif (not is_long) and short_maker_hit:
                         pending_limits.pop(asset_key, None)
                         _try_open_position(
                             sig=sig,
@@ -1702,22 +1716,25 @@ class BacktestEngine:
                         )
                     elif (is_long and b_open <= lim_px) or ((not is_long) and b_open >= lim_px):
                         pending_limits.pop(asset_key, None)
-                        exec_px = apply_slippage(
-                            price=b_open,
-                            direction=sig.direction,
-                            is_entry=True,
-                            slippage_bps=self.cfg.costs.slippage_bps,
-                        )
-                        _try_open_position(
-                            sig=sig,
-                            cache=cache,
-                            ideal_entry=b_open,
-                            exec_entry=exec_px,
-                            fee_rate=self.cfg.costs.taker_fee_rate,
-                            is_limit_fill=False,
-                            bar_open_utc=bar_open_utc,
-                            ts_ms=ts_ms,
-                        )
+                        if self.cfg.allow_limit_gap_taker_fill:
+                            exec_px = apply_slippage(
+                                price=b_open,
+                                direction=sig.direction,
+                                is_entry=True,
+                                slippage_bps=self.cfg.costs.slippage_bps,
+                            )
+                            _try_open_position(
+                                sig=sig,
+                                cache=cache,
+                                ideal_entry=b_open,
+                                exec_entry=exec_px,
+                                fee_rate=self.cfg.costs.taker_fee_rate,
+                                is_limit_fill=False,
+                                bar_open_utc=bar_open_utc,
+                                ts_ms=ts_ms,
+                            )
+                        else:
+                            signals_skipped_gap += 1
                     else:
                         order.bars_remaining -= 1
                         if order.bars_remaining <= 0:

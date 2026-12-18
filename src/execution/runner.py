@@ -691,6 +691,7 @@ from src.observability.pulse import (
 from src.observability.resilience import CandleCursorStore, HealthcheckPinger
 
 from src.observability.funnel import CycleObservation
+from src.observability.limit_telemetry import LimitOrderTelemetryStore
 from src.observability.shadow_ledger import (
     ShadowLedger,
     build_shadow_from_near_miss,
@@ -705,9 +706,14 @@ from src.risk.portfolio_coordinator import (
     OpenPositionSnapshot,
     PortfolioCoordinator,
     PortfolioRiskState,
+    RollingCorrelationTracker,
 )
 from src.strategy.base import StrategyContext, StrategyRegistry
-from src.strategy.mean_reversion_4h import CryptoMeanReversion4hStrategy
+from src.strategy.mean_reversion_4h import (
+    CryptoMeanRev4hFundingShadowStrategy,
+    CryptoMeanRev4hPartialZShadowStrategy,
+    CryptoMeanReversion4hStrategy,
+)
 
 DEFAULT_SYMBOL_RULES: dict[str, SymbolTradingRules] = {
     "BTC": SymbolTradingRules(step_size=0.001, min_qty=0.001, min_notional=50.0, tick_size=0.1),
@@ -852,10 +858,32 @@ class PaperTradingRunner:
         )
         self.obs_store = ObservabilityStore(db_path=self.observability_db_path)
         self.shadow_ledger = ShadowLedger(self.obs_store)
-        self.data_hub = DataHub(storage=self.market_storage)
+        self.data_hub = DataHub(storage=self.market_storage, max_ohlcv_bars=400, max_funding_rows=400, max_deriv_rows=240)
         self.strategy_registry = StrategyRegistry()
         self.strategy_registry.register(CryptoMeanReversion4hStrategy())
-        self.portfolio_coordinator = PortfolioCoordinator()
+        self.strategy_registry.register(CryptoMeanRev4hFundingShadowStrategy())
+        self.strategy_registry.register(CryptoMeanRev4hPartialZShadowStrategy())
+        self.correlation_tracker = RollingCorrelationTracker(
+            lookback_bars_4h=360,
+            refresh_interval_ms=24 * 3600 * 1000,
+        )
+        self.portfolio_coordinator = PortfolioCoordinator.from_risk_settings(
+            config.settings.risk,
+            max_portfolio_heat_r=2.0,
+            max_correlated_group_heat_r=1.5,
+            correlation_threshold=0.70,
+            max_unrealized_drawdown_pct=10.0,
+            max_same_direction_crypto_override=2,
+        )
+        self.swing_allowed_assets: tuple[str, ...] | None = self._load_swing_allowed_assets()
+        self.uni_p2_paper_cfg: dict[str, Any] = self._load_uni_p2_paper_cfg()
+        if bool(self.uni_p2_paper_cfg.get("enabled", False)):
+            self.paper_broker.configure_limit_execution(
+                require_trade_through=bool(self.uni_p2_paper_cfg.get("require_limit_trade_through", True)),
+                trade_through_bps=float(self.uni_p2_paper_cfg.get("limit_trade_through_bps", 1.0)),
+                allow_gap_taker_fill=bool(self.uni_p2_paper_cfg.get("allow_limit_gap_taker_fill", False)),
+            )
+        self.limit_telemetry = LimitOrderTelemetryStore(db_path=self.obs_store.db_path)
         self.cursor_store = CandleCursorStore(db_path=self.observability_db_path)
         self.healthcheck = (
             HealthcheckPinger(ping_url=healthcheck_url)
@@ -1012,6 +1040,166 @@ class PaperTradingRunner:
             stale_warnings=stale_warnings,
         )
 
+    def _load_swing_allowed_assets(self) -> tuple[str, ...] | None:
+        """config/strategy.yaml -> swing_symbol_isolation aktifse yalnizca izinli swing varliklarini dondurur."""
+        import yaml
+
+        cfg_p = self.project_root / "config" / "strategy.yaml"
+        if not cfg_p.exists():
+            return None
+        try:
+            raw = yaml.safe_load(cfg_p.read_text(encoding="utf-8-sig")) or {}
+            sec = raw.get("swing_symbol_isolation") or {}
+            if isinstance(sec, dict) and bool(sec.get("enabled", False)):
+                assets = sec.get("allowed_assets") or []
+                cleaned = tuple(str(a).upper().strip() for a in assets if str(a).strip())
+                return cleaned if cleaned else None
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("swing_symbol_isolation okunamadi: {}", exc)
+        return None
+
+    def _load_uni_p2_paper_cfg(self) -> dict[str, Any]:
+        import yaml
+
+        default_cfg = {
+            "enabled": False,
+            "mean_rev_variant_id": "exp_c1_funding_shadow",
+            "mean_rev_risk_pct": 0.75,
+            "mean_rev_limit_expiry_bars_15m": 16,
+        }
+        cfg_p = self.project_root / "config" / "strategy.yaml"
+        if not cfg_p.exists():
+            return default_cfg
+        try:
+            raw = yaml.safe_load(cfg_p.read_text(encoding="utf-8-sig")) or {}
+            sec = raw.get("uni_p2_paper_execution") or {}
+            if isinstance(sec, dict):
+                default_cfg.update(sec)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("uni_p2_paper_execution okunamadi: {}", exc)
+        return default_cfg
+
+    def _route_uni_p2_intent_to_paper_broker(
+        self,
+        *,
+        intent: Any,
+        ref_utc: datetime,
+        ks_active: bool,
+    ) -> bool:
+        """UNI_P2 aktifse (ve yalnizca DRY_RUN=true iken) EXP-C1 niyetini PaperBroker limit emrine cevirir."""
+        if not bool(self.uni_p2_paper_cfg.get("enabled", False)):
+            return False
+        if ks_active or not self.config.is_dry_run:
+            return False
+        target_variant = str(self.uni_p2_paper_cfg.get("mean_rev_variant_id", "exp_c1_funding_shadow"))
+        if intent.strategy_id != "mean_rev_4h_v1" or intent.variant_id != target_variant:
+            return False
+
+        from src.strategy.models import CategoryScore, MTFAlignment, SignalDirection, TradeSignal
+
+        existing_assets = {p.asset for p in self.paper_store.get_open_positions()}
+        existing_pending = {p.asset for p in self.paper_store.get_pending_limits()}
+        if intent.asset in existing_assets or intent.asset in existing_pending:
+            return False
+
+        sdir = SignalDirection.LONG if intent.direction == "LONG" else SignalDirection.SHORT
+        is_long = sdir == SignalDirection.LONG
+        lim_px = round(intent.entry_price * (1.0 - 0.0002 if is_long else 1.0 + 0.0002), 6)
+        sl_px = float(intent.stop_loss)
+        tp1_px = float(intent.tp1)
+        if (is_long and not (sl_px < lim_px < tp1_px)) or ((not is_long) and not (tp1_px < lim_px < sl_px)):
+            return False
+
+        prof = self.config.assets.assets.get(intent.asset)
+        max_lev = int(getattr(prof, "max_leverage", 5) or 5)
+        risk_pct = float(self.uni_p2_paper_cfg.get("mean_rev_risk_pct", 0.75))
+        expiry_bars = int(self.uni_p2_paper_cfg.get("mean_rev_limit_expiry_bars_15m", 16))
+        stop_dist_pct = round(abs(lim_px - sl_px) / lim_px * 100.0, 4)
+        rr1 = round(abs(tp1_px - lim_px) / max(1e-12, abs(lim_px - sl_px)), 4)
+        bias_int = 1 if is_long else -1
+
+        mtf = MTFAlignment(
+            macro_1d_bias=0,
+            macro_4h_bias=bias_int,
+            setup_1h_bias=bias_int,
+            entry_15m_bias=bias_int,
+            macro_1d_regime="RANGING",
+            macro_4h_regime="RANGING",
+            setup_1h_regime="RANGING",
+            entry_15m_regime="RANGING",
+            allowed_direction=sdir,
+            alignment_level="PARTIAL_ALIGN",
+            summary=f"4H Mean-Rev EXP-C1 ({intent.direction})",
+        )
+        sig = TradeSignal(
+            asset=intent.asset,
+            symbol=intent.symbol.upper(),
+            asset_class="crypto",
+            direction=sdir,
+            score=float(intent.score),
+            confidence_label="STRONG" if float(intent.score) >= 80.0 else "MODERATE",
+            mtf_alignment=mtf,
+            category_scores={
+                "mean_rev_4h": CategoryScore(
+                    name="mean_rev_4h",
+                    score=float(intent.score),
+                    weight=1.0,
+                    reasons=list(intent.reasons),
+                )
+            },
+            entry_price=lim_px,
+            entry_zone_low=lim_px,
+            entry_zone_high=lim_px,
+            stop_loss=sl_px,
+            tp1=tp1_px,
+            tp2=tp1_px,
+            tp3=tp1_px,
+            stop_distance_pct=stop_dist_pct,
+            rr_tp1=rr1,
+            rr_tp2=rr1,
+            rr_tp3=rr1,
+            risk_per_trade_pct=risk_pct,
+            max_leverage_cap=max_lev,
+            reasons=list(intent.reasons),
+            generated_at_utc=ensure_utc(ref_utc),
+        )
+        candle_ms = (
+            int(intent.candle_open_ms)
+            if intent.candle_open_ms > 0
+            else int(ensure_utc(ref_utc).timestamp() * 1000)
+        )
+        pending = self.paper_broker.place_pending_limit(
+            signal=sig,
+            candle_open_ms=candle_ms,
+            now_utc=ref_utc,
+            bars_remaining_override=expiry_bars,
+        )
+        self.limit_telemetry.record_placed(
+            placed_ts_ms=int(ensure_utc(ref_utc).timestamp() * 1000),
+            asset=pending.asset,
+            symbol=pending.symbol,
+            strategy_id=intent.strategy_id,
+            variant_id=intent.variant_id,
+            direction=intent.direction,
+            limit_price=pending.limit_price,
+            stop_loss=pending.stop_loss,
+            tp1=pending.tp1,
+            bars_ttl=pending.bars_remaining,
+        )
+        logger.info(
+            "UNI_P2 PAPER LIMIT | {}/{} {} {} | Limit={:.4f} SL={:.4f} TP1={:.4f} | TTL={} mum | Risk=%{:.2f}",
+            intent.strategy_id,
+            intent.variant_id,
+            pending.asset,
+            intent.direction,
+            pending.limit_price,
+            pending.stop_loss,
+            pending.tp1,
+            pending.bars_remaining,
+            pending.risk_per_trade_pct,
+        )
+        return True
+
     def _evaluate_challengers_shadow(
         self,
         *,
@@ -1026,6 +1214,7 @@ class PaperTradingRunner:
         self.data_hub.clear()
         as_of_ms = int(ensure_utc(ref_utc).timestamp() * 1000)
         asset_cls_by_sym: dict[str, str] = {}
+        closes_4h_by_sym: dict[str, pd.Series] = {}
         challenger_intents = []
 
         for asset_name, frames in frames_by_asset.items():
@@ -1040,9 +1229,11 @@ class PaperTradingRunner:
                 if df_tf is not None and not df_tf.empty:
                     self.data_hub.put_ohlcv(sym, tf_key, df_tf)
 
-            closed_4h = self.data_hub.get_closed(sym, "4h", as_of_ms=as_of_ms, limit=240)
+            closed_4h = self.data_hub.get_closed(sym, "4h", as_of_ms=as_of_ms, limit=365)
             if closed_4h.empty:
                 continue
+            if "open_time_ms" in closed_4h.columns and "close" in closed_4h.columns:
+                closes_4h_by_sym[sym] = closed_4h.set_index("open_time_ms")["close"].astype(float)
 
             hyst_4h = classify_latest_regime(closed_4h, tail_bars=240)
             ctx = StrategyContext(
@@ -1083,15 +1274,84 @@ class PaperTradingRunner:
         except Exception as pos_exc:  # noqa: BLE001
             logger.debug("Challenger coordinator acik pozisyon ozeti atlandi: {}", pos_exc)
 
+        pending_snaps: list[OpenPositionSnapshot] = []
+        try:
+            for p_ord in self.paper_store.get_pending_limits():
+                po_asset = str(getattr(p_ord, "asset", ""))
+                po_prof = self.config.assets.assets.get(po_asset)
+                po_sym = str(getattr(p_ord, "symbol", "") or (po_prof.symbol if po_prof else po_asset)).upper()
+                po_cls = po_prof.asset_class if po_prof else "crypto"
+                raw_pdir = getattr(p_ord, "direction", "LONG")
+                po_dir = str(getattr(raw_pdir, "value", raw_pdir)).upper()
+                if po_dir not in ("LONG", "SHORT"):
+                    continue
+                pending_snaps.append(
+                    OpenPositionSnapshot(
+                        asset=po_asset,
+                        symbol=po_sym,
+                        asset_class=po_cls,
+                        direction=po_dir,  # type: ignore[arg-type]
+                        strategy_id=str(getattr(p_ord, "strategy_id", "swing_v1")),
+                        risk_r=float(getattr(p_ord, "risk_r", 1.0) or 1.0),
+                        is_pending=True,
+                    )
+                )
+        except Exception as pend_exc:  # noqa: BLE001
+            logger.debug("Challenger coordinator bekleyen limit ozeti atlandi: {}", pend_exc)
+
+        unreal_dd_pct = 0.0
+        if open_snaps:
+            try:
+                acct = self.paper_store.get_account(now_utc=ref_utc)
+                bal_val = float(
+                    getattr(acct, "balance_usd", None)
+                    or getattr(acct, "realized_equity_usd", None)
+                    or getattr(acct, "equity_usd", 0.0)
+                    or 0.0
+                )
+                unreal_val = getattr(acct, "unrealized_pnl_usd", None)
+                if unreal_val is None:
+                    eq_val = float(getattr(acct, "equity_usd", bal_val) or bal_val)
+                    unreal_val = eq_val - bal_val
+                unreal_f = float(unreal_val or 0.0)
+                if bal_val > 0.0 and unreal_f < 0.0:
+                    unreal_dd_pct = (unreal_f / bal_val) * 100.0
+            except Exception as dd_exc:  # noqa: BLE001
+                logger.debug("Challenger coordinator DD ozeti atlandi: {}", dd_exc)
+
+        corr_matrix = self.correlation_tracker.get_matrix(closes_4h_by_sym, as_of_ms=as_of_ms)
+
         risk_state = PortfolioRiskState(
             open_positions=tuple(open_snaps),
+            pending_orders=tuple(pending_snaps),
+            unrealized_drawdown_pct=unreal_dd_pct,
             kill_switch_active=ks_active,
+            correlation_matrix=corr_matrix,
         )
-        decisions = self.portfolio_coordinator.coordinate(
-            challenger_intents,
-            risk_state,
-            asset_class_by_symbol=asset_cls_by_sym,
+        heat_snap = self.portfolio_coordinator.compute_heat_snapshot(risk_state)
+        logger.debug(
+            "CHALLENGER COORD STATE | open_heat={:.2f}R pending_heat={:.2f}R total={:.2f}R corr_pairs={} dd={:.2f}%",
+            heat_snap.open_position_heat_r,
+            heat_snap.pending_order_heat_r,
+            heat_snap.total_heat_r,
+            len(corr_matrix),
+            unreal_dd_pct,
         )
+        # Her SHADOW varyanti (crypto_v1, exp_c1, exp_b) gercek portfoy riskine karsi ayri koordine edilir;
+        # boylece ayni bardaki kardes SHADOW varyantlar birbirini MAX_PER_ASSET ile bloklamaz.
+        intents_by_variant: dict[tuple[str, str], list] = {}
+        for ci in challenger_intents:
+            intents_by_variant.setdefault((ci.strategy_id, ci.variant_id), []).append(ci)
+
+        decisions = []
+        for _vkey, v_intents in intents_by_variant.items():
+            decisions.extend(
+                self.portfolio_coordinator.coordinate(
+                    v_intents,
+                    risk_state,
+                    asset_class_by_symbol=asset_cls_by_sym,
+                )
+            )
 
         out_shadows: list[ShadowTrade] = []
         for dec in decisions:
@@ -1117,6 +1377,7 @@ class PaperTradingRunner:
                 if it.candle_open_ms > 0
                 else ensure_utc(ref_utc)
             )
+            self._route_uni_p2_intent_to_paper_broker(intent=it, ref_utc=ref_utc, ks_active=ks_active)
             out_shadows.append(
                 ShadowTrade(
                     candle_ts_utc=candle_dt,
@@ -1185,6 +1446,24 @@ class PaperTradingRunner:
                 )
         else:
             lines.append("\u2022 Hen\u00fcz yeterli kapal\u0131 near-miss verisi yok.")
+
+        tel = self.limit_telemetry.get_summary()
+        lines.append("")
+        lines.append("<b>3. Pasif Limit Telemetrisi (Fill-Rate &amp; Adverse Selection)</b>")
+        if tel.total_placed > 0:
+            adv15 = f"{tel.avg_adv_sel_15m_bps:+.1f} bps" if tel.avg_adv_sel_15m_bps is not None else "bekleniyor"
+            adv60 = f"{tel.avg_adv_sel_1h_bps:+.1f} bps" if tel.avg_adv_sel_1h_bps is not None else "bekleniyor"
+            lines.append(
+                f"\u2022 Toplam: <b>{tel.total_placed}</b> | Doldu: <b>{tel.filled}</b> | "
+                f"S\u00fcre/\u0130ptal: {tel.expired} | Bekleyen: {tel.pending} | "
+                f"Fill-Rate: <b>%{tel.fill_rate_pct:.1f}</b>"
+            )
+            lines.append(
+                f"\u2022 Ort. Bekleme: <b>{tel.avg_wait_bars:.1f}</b> mum | "
+                f"AdvSel 15dk: <code>{adv15}</code> | 1sa: <code>{adv60}</code>"
+            )
+        else:
+            lines.append("\u2022 Hen\u00fcz kaydedilen pasif limit emri yok.")
 
         return "\n".join(lines)
 
@@ -1351,6 +1630,7 @@ class PaperTradingRunner:
         # 4a. Limit modunda bekleyen geri çekilme emirlerini yeni 15m mumlarıyla doldur/iptal et
         opened_count = 0
         if use_limit_mode and not ks_active:
+            _pre_pending_assets = {p.asset: p for p in self.paper_store.get_pending_limits()}
             filled_positions = self.paper_broker.process_pending_limits(
                 latest_15m_by_asset=latest_15m_map,
                 asset_profiles=self.config.assets.assets,
@@ -1380,6 +1660,20 @@ class PaperTradingRunner:
                     f"• <b>TP1/TP2/TP3:</b> <code>{pos.tp1:.4f}</code> / <code>{pos.tp2:.4f}</code> / <code>{pos.tp3:.4f}</code>\n"
                     f"• <b>Miktar:</b> {pos.initial_quantity} ({pos.leverage}x) | <b>Risk:</b> ${pos.planned_risk_usd:.2f}"
                 )
+
+            _post_pending_assets = {p.asset for p in self.paper_store.get_pending_limits()}
+            _filled_assets = {p.asset for p in filled_positions}
+            for _fpos in filled_positions:
+                self.limit_telemetry.record_filled(
+                    asset=_fpos.asset,
+                    fill_price=float(_fpos.entry_price),
+                    filled_ts_ms=int(ensure_utc(ref_utc).timestamp() * 1000),
+                )
+            _gap_cancelled = getattr(self.paper_broker, "last_cancelled_gap_assets", set())
+            for _exp_asset in set(_pre_pending_assets.keys()) - _post_pending_assets - _filled_assets:
+                _st = "CANCELLED_GAP" if _exp_asset in _gap_cancelled else "EXPIRED"
+                self.limit_telemetry.record_expired(asset=_exp_asset, status=_st)
+            self.limit_telemetry.update_adverse_selection(latest_15m_map)
 
         # 4b. Açık paper pozisyonları yeni kapanan 15m mumlarıyla güncelle (SL/TP/PROFIT_LOCK kontrolü)
         closed_trades = self.paper_broker.update_open_positions(
@@ -1468,6 +1762,9 @@ class PaperTradingRunner:
         processed_cursors: list[tuple[str, str, int]] = []
 
         for asset_name, frames in frames_by_asset.items():
+            if self.swing_allowed_assets is not None and asset_name.upper() not in self.swing_allowed_assets:
+                current_decisions[asset_name] = "Swing strateji sembol izolasyonu (pasif)"
+                continue
             profile = self.config.assets.assets[asset_name]
             df_15m = frames["15m"]
             if len(df_15m) < 210:
@@ -1707,6 +2004,18 @@ class PaperTradingRunner:
                     signal=sig,
                     candle_open_ms=candle_open_ms,
                     now_utc=ref_utc,
+                )
+                self.limit_telemetry.record_placed(
+                    placed_ts_ms=int(ensure_utc(ref_utc).timestamp() * 1000),
+                    asset=pending_order.asset,
+                    symbol=pending_order.symbol,
+                    strategy_id="swing_v1",
+                    variant_id="champion",
+                    direction=pending_order.direction.value,
+                    limit_price=pending_order.limit_price,
+                    stop_loss=pending_order.stop_loss,
+                    tp1=pending_order.tp1,
+                    bars_ttl=pending_order.bars_remaining,
                 )
                 pending_placed_count += 1
                 current_decisions[asset_name] = (

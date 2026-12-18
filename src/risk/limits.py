@@ -94,6 +94,7 @@ def check_signal_quality_limits(
     risk_cfg: RiskSettings,
     safety_cfg: SafetySettings,
     current_spread_pct: float | None = None,
+    min_rr_override: float | None = None,
 ) -> tuple[bool, list[str]]:
     """Stop-loss zorunluluğu, minimum Risk/Ödül oranı ve anlık spread limitini kontrol eder."""
     errors: list[str] = []
@@ -104,11 +105,12 @@ def check_signal_quality_limits(
     if signal.entry_price is None or signal.entry_price <= 0.0:
         errors.append("Geçerli giriş fiyatı (entry_price) eksik.")
 
-    if signal.rr_tp1 is None or signal.rr_tp1 < risk_cfg.min_risk_reward_ratio:
+    min_rr = risk_cfg.min_risk_reward_ratio if min_rr_override is None else float(min_rr_override)
+    if signal.rr_tp1 is None or signal.rr_tp1 < min_rr:
         rr_val = 0.0 if signal.rr_tp1 is None else signal.rr_tp1
         errors.append(
             f"Minimum Risk/Ödül oranı sağlanmadı: 1:{rr_val:.2f} "
-            f"(en az 1:{risk_cfg.min_risk_reward_ratio:.2f} gerekli)."
+            f"(en az 1:{min_rr:.2f} gerekli)."
         )
 
     if current_spread_pct is not None and current_spread_pct > profile.max_spread_pct:

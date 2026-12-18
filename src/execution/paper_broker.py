@@ -428,9 +428,29 @@ class PaperBroker:
         self,
         store: PaperTradingStore,
         cfg: PaperTradingSettings,
+        *,
+        require_limit_trade_through: bool = False,
+        limit_trade_through_bps: float = 1.0,
+        allow_limit_gap_taker_fill: bool = True,
     ) -> None:
         self.store = store
         self.cfg = cfg
+        self.require_limit_trade_through = bool(require_limit_trade_through)
+        self.limit_trade_through_bps = float(limit_trade_through_bps)
+        self.allow_limit_gap_taker_fill = bool(allow_limit_gap_taker_fill)
+        self.last_cancelled_gap_assets: set[str] = set()
+
+    def configure_limit_execution(
+        self,
+        *,
+        require_trade_through: bool,
+        trade_through_bps: float = 1.0,
+        allow_gap_taker_fill: bool = False,
+    ) -> None:
+        """UNI_P2 / P0 backtest paritesi icin pasif limit dolum kurallarini ayarlar."""
+        self.require_limit_trade_through = bool(require_trade_through)
+        self.limit_trade_through_bps = float(trade_through_bps)
+        self.allow_limit_gap_taker_fill = bool(allow_gap_taker_fill)
 
     def get_portfolio_state(self, now_utc: datetime | None = None) -> PortfolioState:
         """RiskManager'ın beklediği canlı sanal portföy fotoğrafını üretir."""
@@ -456,6 +476,8 @@ class PaperBroker:
         signal: TradeSignal,
         candle_open_ms: int,
         now_utc: datetime | None = None,
+        *,
+        bars_remaining_override: int | None = None,
     ) -> PaperPendingLimitRecord:
         """Sinyalin geri çekilme kenarına kalıcı Maker limit emri yerleştirir."""
         if (
@@ -488,7 +510,11 @@ class PaperBroker:
             tp1=float(signal.tp1),
             tp2=float(signal.tp2),
             tp3=float(signal.tp3),
-            bars_remaining=max(1, int(self.cfg.limit_expiry_bars_15m)),
+            bars_remaining=(
+                max(1, int(bars_remaining_override))
+                if bars_remaining_override is not None
+                else max(1, int(self.cfg.limit_expiry_bars_15m))
+            ),
             signal_score=float(signal.score),
             mtf_alignment_level=signal.mtf_alignment.alignment_level,
             entry_regime_1h=signal.mtf_alignment.setup_1h_regime,
@@ -598,6 +624,7 @@ class PaperBroker:
         now_utc: datetime | None = None,
     ) -> list[PaperPositionRecord]:
         """Bekleyen geri çekilme limit emirlerini yeni kapanan 15m mumlarıyla değerlendirir."""
+        self.last_cancelled_gap_assets = set()
         pending_orders = self.store.get_pending_limits()
         if not pending_orders:
             return []
@@ -647,12 +674,23 @@ class PaperBroker:
                     break
 
                 fill_kind: str | None = None
-                if is_long and b_open > lim_px and b_low <= lim_px:
-                    fill_kind = "maker"
-                elif (not is_long) and b_open < lim_px and b_high >= lim_px:
-                    fill_kind = "maker"
+                tt_frac = max(0.0, self.limit_trade_through_bps) / 10_000.0
+                if is_long and b_open > lim_px:
+                    maker_hit = (b_low < lim_px * (1.0 - tt_frac)) if self.require_limit_trade_through else (b_low <= lim_px)
+                    if maker_hit:
+                        fill_kind = "maker"
+                elif (not is_long) and b_open < lim_px:
+                    maker_hit = (b_high > lim_px * (1.0 + tt_frac)) if self.require_limit_trade_through else (b_high >= lim_px)
+                    if maker_hit:
+                        fill_kind = "maker"
                 elif (is_long and b_open <= lim_px) or ((not is_long) and b_open >= lim_px):
-                    fill_kind = "taker_gap"
+                    if self.allow_limit_gap_taker_fill:
+                        fill_kind = "taker_gap"
+                    else:
+                        self.store.delete_pending_limit(order.asset)
+                        self.last_cancelled_gap_assets.add(order.asset)
+                        order_resolved = True
+                        break
 
                 if fill_kind is not None:
                     self.store.delete_pending_limit(order.asset)
@@ -728,6 +766,11 @@ class PaperBroker:
                     )
 
                     portfolio = self.get_portfolio_state(now_utc=bar_open_utc)
+                    is_single_tp_mr = (
+                        abs(order.tp1 - order.tp2) < 1e-9
+                        and abs(order.tp2 - order.tp3) < 1e-9
+                        and str(order.entry_regime_1h).upper() == "RANGING"
+                    )
                     decision = risk_manager.evaluate(
                         signal=rebuilt_sig,
                         profile=profile,
@@ -735,6 +778,7 @@ class PaperBroker:
                         now_utc=bar_open_utc,
                         macro_events=macro_events,
                         symbol_rules=rules_map.get(order.asset),
+                        min_rr_override=0.95 if is_single_tp_mr else None,
                     )
                     if decision.approved and decision.position_plan is not None:
                         # initial_last_bar_open_ms = bar_open_ms - 1 sayesinde update_open_positions

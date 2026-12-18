@@ -84,8 +84,10 @@ def test_runner_challenger_mean_rev_4h_shadow_register_idempotent_and_settle(tmp
         frames_by_asset={"BTC": {"4h": df_4h}, "GOLD": {"4h": df_4h}},
         ks_active=False,
     )
-    assert len(shadows) == 1
-    sh = shadows[0]
+    assert len(shadows) == 2
+    assert {s.variant_id for s in shadows} == {"crypto_v1", "exp_b_partial_z_shadow"}
+    assert all(s.symbol == "BTCUSDT" for s in shadows)
+    sh = next(s for s in shadows if s.variant_id == "crypto_v1")
     assert sh.strategy_id == "mean_rev_4h_v1"
     assert sh.variant_id == "crypto_v1"
     assert sh.source_type == "challenger"

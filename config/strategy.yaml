@@ -323,3 +323,54 @@ scalp:
   max_holding_bars_15m: 24
   cooldown_minutes: 90
   validity_minutes: 20
+
+# ============================================================
+# BEY?N #3: FUNDING + OI CROWDING KIRILIM MOTORU (P2 - SHADOW)
+# ============================================================
+funding_oi_crowding_4h:
+  enabled: false
+  mode: "SHADOW"
+  allowed_symbols:
+    - "BTCUSDT"
+    - "ETHUSDT"
+    - "SOLUSDT"
+  risk_r: 0.35
+  max_hold_bars_4h: 24
+  funding_lookback_records: 270
+  funding_min_records: 90
+  funding_low_quantile: 0.05
+  funding_high_quantile: 0.95
+  oi_period: "1h"
+  oi_lookback_hours: 24
+  oi_max_staleness_hours: 6
+  min_oi_change_pct: 0.0
+  atr_period: 14
+  sl_atr_mult: 2.0
+  tp_atr_mult: 2.5
+  tail_bars_4h: 120
+
+# ============================================================
+# SWING_V1 STRATEJ?-BAZLI SEMBOL ?ZOLASYONU (Global assets.yaml'a dokunmaz)
+# enabled: true yap?ld???nda swing_v1 yaln?zca listedeki varl?klar? tarar;
+# mean_rev_4h_v1 BTC ?zerinde ?al??maya devam eder.
+# ============================================================
+swing_symbol_isolation:
+  enabled: true
+  allowed_assets:
+    - "ETH"
+    - "SOL"
+
+# ============================================================
+# UNI_P2 PAPER BROKER ENTEGRASYONU (Swing ETH+SOL + Mean-Rev EXP-C1)
+# Yalnizca DRY_RUN=true altinda calisir. Aktif etmek icin:
+#   swing_symbol_isolation.enabled: true
+#   uni_p2_paper_execution.enabled: true
+# ============================================================
+uni_p2_paper_execution:
+  enabled: true
+  mean_rev_variant_id: "exp_c1_funding_shadow"
+  mean_rev_risk_pct: 0.75
+  mean_rev_limit_expiry_bars_15m: 16
+  require_limit_trade_through: true
+  limit_trade_through_bps: 1.0
+  allow_limit_gap_taker_fill: false

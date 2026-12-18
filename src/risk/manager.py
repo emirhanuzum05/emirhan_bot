@@ -69,6 +69,7 @@ class RiskManager:
         macro_events: list[ScheduledMacroEvent] | None = None,
         current_spread_pct: float | None = None,
         symbol_rules: SymbolTradingRules | None = None,
+        min_rr_override: float | None = None,
     ) -> RiskDecision:
         """Bir TradeSignal adayını tüm risk bariyerlerinden geçirir ve RiskDecision döndürür."""
         eval_time = utc_now() if now_utc is None else ensure_utc(now_utc)
@@ -110,6 +111,7 @@ class RiskManager:
             risk_cfg=self.risk_cfg,
             safety_cfg=self.safety_cfg,
             current_spread_pct=current_spread_pct,
+            min_rr_override=min_rr_override,
         )
         if not quality_ok:
             rejections.extend(quality_errors)

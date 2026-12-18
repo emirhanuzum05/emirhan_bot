@@ -432,6 +432,7 @@ def run_walk_forward_validation(
     n_folds: int = 3,
     candidate_min_scores: list[float] | None = None,
     min_is_trades_for_selection: int = 3,
+    embargo_bars_15m: int = 0,
 ) -> WalkForwardReport:
     """Kayan pencereli (rolling) Walk-Forward doğrulaması çalıştırır ve overfitting analizi yapar."""
     cfg = backtest_cfg or BacktestConfig()
@@ -474,7 +475,7 @@ def run_walk_forward_validation(
     for fold_idx in range(n_folds):
         is_start_idx = fold_idx * block_size
         is_end_idx = (fold_idx + 2) * block_size - 1
-        oos_start_idx = (fold_idx + 2) * block_size
+        oos_start_idx = min(len(timeline) - 1, (fold_idx + 2) * block_size + max(0, int(embargo_bars_15m)))
         oos_end_idx = (
             len(timeline) - 1 if fold_idx == n_folds - 1 else (fold_idx + 3) * block_size - 1
         )

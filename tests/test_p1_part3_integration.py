@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -90,7 +90,7 @@ def test_runner_p1_part3_hysteresis_regime_and_golge_end_to_end(tmp_path):
 
     # regime_log icinde vol_pct ve bb_width_pct dolmus olmali
     row = runner.obs_store._conn.execute(
-        "SELECT vol_pct, bb_width_pct FROM regime_log WHERE symbol = 'BTCUSDT' ORDER BY candle_ts_utc DESC LIMIT 1"
+        "SELECT vol_pct, bb_width_pct FROM regime_log WHERE symbol IN ('ETHUSDT', 'SOLUSDT', 'BTCUSDT') ORDER BY candle_ts_utc DESC LIMIT 1"
     ).fetchone()
     assert row is not None
     assert row["vol_pct"] is not None

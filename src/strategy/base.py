@@ -34,6 +34,10 @@ class StrategyIntent:
     max_hold_bars: int = 48
     reasons: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    expected_net_edge_r: float | None = None
+    edge_uncertainty_r: float = 0.0
+    edge_sample_size: int = 0
+    estimated_cost_r: float = 0.0
 
     def __post_init__(self) -> None:
         if self.entry_price <= 0 or self.stop_loss <= 0 or self.tp1 <= 0:

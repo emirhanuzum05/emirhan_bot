@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -132,7 +132,12 @@ def test_runner_cursor_makes_second_run_on_same_candle_idempotent(tmp_path):
 
     # 2. Tur (ayni 15m mumu, restart simulasyonu) -> cursor atlar, tekrar islem/Gemini cagrisi yapmaz
     runner.run_once(now_utc=ref_utc)
-    assert all("cursor" in v.lower() for v in runner._last_scan_decisions.values())
+    active_decisions = {
+        k: v for k, v in runner._last_scan_decisions.items()
+        if runner.swing_allowed_assets is None or k in runner.swing_allowed_assets
+    }
+    assert len(active_decisions) >= 1
+    assert all("cursor" in v.lower() for v in active_decisions.values())
 
     runner.cursor_store.close()
     runner.obs_store.close()
