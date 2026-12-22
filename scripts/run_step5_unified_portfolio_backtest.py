@@ -253,6 +253,7 @@ def run_unified_simulation(
     end_ts_ms: int | None = None,
     cost_mult: float = 1.0,
     n_trials: int = 6,
+    include_details: bool = False,
 ) -> dict[str, Any]:
     """
     Tek $1,000 kasa + tek PortfolioCoordinator 2.0 altinda birlesik 15m event-driven portfoy simulasyonu.
@@ -654,6 +655,9 @@ def run_unified_simulation(
     stats["by_strategy"] = by_strat
     stats["veto_counts"] = dict(veto_counts)
     stats["approved_counts"] = dict(approved_counts)
+    if include_details:
+        stats["closed_trades"] = closed_trades
+        stats["equity_points"] = equity_points
     return stats
 
 

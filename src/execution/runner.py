@@ -1094,6 +1094,11 @@ class PaperTradingRunner:
         target_variant = str(self.uni_p2_paper_cfg.get("mean_rev_variant_id", "exp_c1_funding_shadow"))
         if intent.strategy_id != "mean_rev_4h_v1" or intent.variant_id != target_variant:
             return False
+        allowed_mr = self.uni_p2_paper_cfg.get("mean_rev_allowed_assets")
+        if allowed_mr:
+            allowed_set = {str(a).upper() for a in allowed_mr}
+            if str(intent.asset).upper() not in allowed_set and str(intent.symbol).upper() not in allowed_set:
+                return False
 
         from src.strategy.models import CategoryScore, MTFAlignment, SignalDirection, TradeSignal
 
@@ -1200,6 +1205,202 @@ class PaperTradingRunner:
         )
         return True
 
+    def _build_portfolio_risk_state(
+        self,
+        *,
+        ref_utc: datetime,
+        ks_active: bool,
+        closes_4h_by_sym: dict[str, pd.Series] | None = None,
+        as_of_ms: int | None = None,
+    ) -> PortfolioRiskState:
+        """Acik pozisyon, bekleyen limit, gunluk realize R ve DD verilerini tek kaynakli PortfolioRiskState'e derler."""
+        base_r_pct = max(1e-6, float(getattr(self.config.settings.risk, "risk_per_trade_pct", 1.0) or 1.0))
+
+        acct = None
+        bal_val = 0.0
+        unreal_dd_pct = 0.0
+        daily_realized_r = 0.0
+        try:
+            acct = self.paper_store.get_account(now_utc=ref_utc)
+            bal_val = float(
+                getattr(acct, "balance_usd", None)
+                or getattr(acct, "realized_equity_usd", None)
+                or getattr(acct, "equity_usd", 0.0)
+                or 0.0
+            )
+            port_state = self.paper_broker.get_portfolio_state(now_utc=ref_utc)
+            daily_pnl_pct = float(getattr(port_state, "total_daily_pnl_pct", 0.0) or 0.0)
+            daily_realized_r = daily_pnl_pct / base_r_pct
+        except Exception as acc_exc:  # noqa: BLE001
+            logger.debug("Coordinator hesap/gunluk R ozeti atlandi: {}", acc_exc)
+
+        open_snaps: list[OpenPositionSnapshot] = []
+        try:
+            for pos in self.paper_store.get_open_positions():
+                p_asset = str(getattr(pos, "asset", ""))
+                p_prof = self.config.assets.assets.get(p_asset)
+                p_sym = str(getattr(pos, "symbol", "") or (p_prof.symbol if p_prof else p_asset)).upper()
+                p_cls = p_prof.asset_class if p_prof else "crypto"
+                raw_dir = getattr(pos, "direction", "LONG")
+                p_dir = str(getattr(raw_dir, "value", raw_dir)).upper()
+                if p_dir not in ("LONG", "SHORT"):
+                    continue
+                pos_risk_pct = getattr(pos, "risk_per_trade_pct", None)
+                if pos_risk_pct is not None and float(pos_risk_pct) > 0.0:
+                    pos_risk_r = round(float(pos_risk_pct) / base_r_pct, 4)
+                else:
+                    planned_usd = float(getattr(pos, "planned_risk_usd", 0.0) or 0.0)
+                    if planned_usd > 0.0 and bal_val > 0.0:
+                        pos_risk_r = round(((planned_usd / bal_val) * 100.0) / base_r_pct, 4)
+                    else:
+                        pos_risk_r = 1.0
+                open_snaps.append(
+                    OpenPositionSnapshot(
+                        asset=p_asset,
+                        symbol=p_sym,
+                        asset_class=p_cls,
+                        direction=p_dir,  # type: ignore[arg-type]
+                        strategy_id=str(getattr(pos, "strategy_id", "swing_v1")),
+                        risk_r=max(0.1, pos_risk_r),
+                    )
+                )
+        except Exception as pos_exc:  # noqa: BLE001
+            logger.debug("Coordinator acik pozisyon ozeti atlandi: {}", pos_exc)
+
+        pending_snaps: list[OpenPositionSnapshot] = []
+        try:
+            for p_ord in self.paper_store.get_pending_limits():
+                po_asset = str(getattr(p_ord, "asset", ""))
+                po_prof = self.config.assets.assets.get(po_asset)
+                po_sym = str(getattr(p_ord, "symbol", "") or (po_prof.symbol if po_prof else po_asset)).upper()
+                po_cls = po_prof.asset_class if po_prof else "crypto"
+                raw_pdir = getattr(p_ord, "direction", "LONG")
+                po_dir = str(getattr(raw_pdir, "value", raw_pdir)).upper()
+                if po_dir not in ("LONG", "SHORT"):
+                    continue
+                ord_risk_pct = getattr(p_ord, "risk_per_trade_pct", None)
+                if ord_risk_pct is not None and float(ord_risk_pct) > 0.0:
+                    ord_risk_r = round(float(ord_risk_pct) / base_r_pct, 4)
+                else:
+                    ord_risk_r = float(getattr(p_ord, "risk_r", 1.0) or 1.0)
+                pending_snaps.append(
+                    OpenPositionSnapshot(
+                        asset=po_asset,
+                        symbol=po_sym,
+                        asset_class=po_cls,
+                        direction=po_dir,  # type: ignore[arg-type]
+                        strategy_id=str(getattr(p_ord, "strategy_id", "swing_v1")),
+                        risk_r=max(0.1, ord_risk_r),
+                        is_pending=True,
+                    )
+                )
+        except Exception as pend_exc:  # noqa: BLE001
+            logger.debug("Coordinator bekleyen limit ozeti atlandi: {}", pend_exc)
+
+        if open_snaps and acct is not None:
+            try:
+                unreal_val = getattr(acct, "unrealized_pnl_usd", None)
+                if unreal_val is None:
+                    eq_val = float(getattr(acct, "equity_usd", bal_val) or bal_val)
+                    unreal_val = eq_val - bal_val
+                unreal_f = float(unreal_val or 0.0)
+                if bal_val > 0.0 and unreal_f < 0.0:
+                    unreal_dd_pct = (unreal_f / bal_val) * 100.0
+            except Exception as dd_exc:  # noqa: BLE001
+                logger.debug("Coordinator DD ozeti atlandi: {}", dd_exc)
+
+        corr_matrix: dict[tuple[str, str], float] = {}
+        if closes_4h_by_sym:
+            ref_ms = int(as_of_ms) if as_of_ms is not None else int(ensure_utc(ref_utc).timestamp() * 1000)
+            corr_matrix = self.correlation_tracker.get_matrix(closes_4h_by_sym, as_of_ms=ref_ms)
+
+        corr_assets = {str(a).upper() for a in getattr(self.config.settings.risk, "correlated_crypto_group", [])}
+        corr_syms = sorted(
+            {
+                str(self.config.assets.assets[a].symbol).upper()
+                for a in corr_assets
+                if a in self.config.assets.assets
+            }
+        )
+        for i in range(len(corr_syms)):
+            for j in range(i + 1, len(corr_syms)):
+                pair_key = (corr_syms[i], corr_syms[j])
+                rev_key = (corr_syms[j], corr_syms[i])
+                if pair_key not in corr_matrix and rev_key not in corr_matrix:
+                    corr_matrix[pair_key] = 0.85
+
+        return PortfolioRiskState(
+            open_positions=tuple(open_snaps),
+            pending_orders=tuple(pending_snaps),
+            daily_realized_r=daily_realized_r,
+            unrealized_drawdown_pct=unreal_dd_pct,
+            kill_switch_active=ks_active,
+            correlation_matrix=corr_matrix,
+        )
+
+    def _check_swing_coordinator_parity(
+        self,
+        *,
+        asset_name: str,
+        profile: AssetProfile,
+        sig: TradeSignal,
+        entry_px: float,
+        candle_open_ms: int,
+        ref_utc: datetime,
+        ks_active: bool,
+        frames_by_asset: dict[str, dict[str, pd.DataFrame]],
+    ) -> tuple[bool, str]:
+        """Swing (champion) girisini de UNI_P2 PortfolioCoordinator tavanlarindan (heat/corr_group/slot) gecirir."""
+        from src.strategy.base import StrategyIntent
+
+        closes_4h_by_sym: dict[str, pd.Series] = {}
+        asset_cls_by_sym: dict[str, str] = {}
+        for a_name, prof_a in self.config.assets.assets.items():
+            sym_u = str(prof_a.symbol).upper()
+            asset_cls_by_sym[sym_u] = str(prof_a.asset_class)
+            fr_a = frames_by_asset.get(a_name, {})
+            df4 = fr_a.get("4h")
+            if df4 is not None and not df4.empty and "close" in df4.columns:
+                closes_4h_by_sym[sym_u] = df4["close"].astype(float)
+
+        risk_state = self._build_portfolio_risk_state(
+            ref_utc=ref_utc,
+            ks_active=ks_active,
+            closes_4h_by_sym=closes_4h_by_sym,
+            as_of_ms=int(ensure_utc(ref_utc).timestamp() * 1000),
+        )
+        base_r_pct = max(1e-6, float(getattr(self.config.settings.risk, "risk_per_trade_pct", 1.0) or 1.0))
+        sig_risk_r = round(float(getattr(sig, "risk_per_trade_pct", base_r_pct) or base_r_pct) / base_r_pct, 4)
+
+        intent = StrategyIntent(
+            strategy_id="swing_v1",
+            variant_id="champion",
+            asset=asset_name,
+            symbol=str(profile.symbol).upper(),
+            timeframe="15m",
+            direction=sig.direction.value,  # type: ignore[arg-type]
+            score=float(sig.score),
+            entry_price=float(entry_px),
+            stop_loss=float(sig.stop_loss or entry_px),
+            tp1=float(sig.tp1 or entry_px),
+            tp2=float(sig.tp2) if sig.tp2 is not None else None,
+            tp3=float(sig.tp3) if sig.tp3 is not None else None,
+            risk_r=max(0.1, sig_risk_r),
+            order_type="LIMIT",
+            max_hold_bars=int(getattr(getattr(self.config.settings, 'paper_trading', None), 'max_holding_bars_15m', 192) or 192),
+            candle_open_ms=int(candle_open_ms),
+            regime_label=str(sig.mtf_alignment.setup_1h_regime) if sig.mtf_alignment else "UNKNOWN",
+            reasons=tuple(sig.reasons),
+        )
+        decisions = self.portfolio_coordinator.coordinate(
+            [intent],
+            risk_state,
+            asset_class_by_symbol=asset_cls_by_sym,
+        )
+        if decisions and not decisions[0].approved:
+            return False, "; ".join(decisions[0].rejection_reasons)
+        return True, ""
+
     def _evaluate_challengers_shadow(
         self,
         *,
@@ -1250,84 +1451,14 @@ class PaperTradingRunner:
         if not challenger_intents:
             return []
 
-        open_snaps: list[OpenPositionSnapshot] = []
-        try:
-            for pos in self.paper_store.get_open_positions():
-                p_asset = str(getattr(pos, "asset", ""))
-                p_prof = self.config.assets.assets.get(p_asset)
-                p_sym = str(getattr(pos, "symbol", "") or (p_prof.symbol if p_prof else p_asset)).upper()
-                p_cls = p_prof.asset_class if p_prof else "crypto"
-                raw_dir = getattr(pos, "direction", "LONG")
-                p_dir = str(getattr(raw_dir, "value", raw_dir)).upper()
-                if p_dir not in ("LONG", "SHORT"):
-                    continue
-                open_snaps.append(
-                    OpenPositionSnapshot(
-                        asset=p_asset,
-                        symbol=p_sym,
-                        asset_class=p_cls,
-                        direction=p_dir,  # type: ignore[arg-type]
-                        strategy_id=str(getattr(pos, "strategy_id", "swing_v1")),
-                        risk_r=1.0,
-                    )
-                )
-        except Exception as pos_exc:  # noqa: BLE001
-            logger.debug("Challenger coordinator acik pozisyon ozeti atlandi: {}", pos_exc)
-
-        pending_snaps: list[OpenPositionSnapshot] = []
-        try:
-            for p_ord in self.paper_store.get_pending_limits():
-                po_asset = str(getattr(p_ord, "asset", ""))
-                po_prof = self.config.assets.assets.get(po_asset)
-                po_sym = str(getattr(p_ord, "symbol", "") or (po_prof.symbol if po_prof else po_asset)).upper()
-                po_cls = po_prof.asset_class if po_prof else "crypto"
-                raw_pdir = getattr(p_ord, "direction", "LONG")
-                po_dir = str(getattr(raw_pdir, "value", raw_pdir)).upper()
-                if po_dir not in ("LONG", "SHORT"):
-                    continue
-                pending_snaps.append(
-                    OpenPositionSnapshot(
-                        asset=po_asset,
-                        symbol=po_sym,
-                        asset_class=po_cls,
-                        direction=po_dir,  # type: ignore[arg-type]
-                        strategy_id=str(getattr(p_ord, "strategy_id", "swing_v1")),
-                        risk_r=float(getattr(p_ord, "risk_r", 1.0) or 1.0),
-                        is_pending=True,
-                    )
-                )
-        except Exception as pend_exc:  # noqa: BLE001
-            logger.debug("Challenger coordinator bekleyen limit ozeti atlandi: {}", pend_exc)
-
-        unreal_dd_pct = 0.0
-        if open_snaps:
-            try:
-                acct = self.paper_store.get_account(now_utc=ref_utc)
-                bal_val = float(
-                    getattr(acct, "balance_usd", None)
-                    or getattr(acct, "realized_equity_usd", None)
-                    or getattr(acct, "equity_usd", 0.0)
-                    or 0.0
-                )
-                unreal_val = getattr(acct, "unrealized_pnl_usd", None)
-                if unreal_val is None:
-                    eq_val = float(getattr(acct, "equity_usd", bal_val) or bal_val)
-                    unreal_val = eq_val - bal_val
-                unreal_f = float(unreal_val or 0.0)
-                if bal_val > 0.0 and unreal_f < 0.0:
-                    unreal_dd_pct = (unreal_f / bal_val) * 100.0
-            except Exception as dd_exc:  # noqa: BLE001
-                logger.debug("Challenger coordinator DD ozeti atlandi: {}", dd_exc)
-
-        corr_matrix = self.correlation_tracker.get_matrix(closes_4h_by_sym, as_of_ms=as_of_ms)
-
-        risk_state = PortfolioRiskState(
-            open_positions=tuple(open_snaps),
-            pending_orders=tuple(pending_snaps),
-            unrealized_drawdown_pct=unreal_dd_pct,
-            kill_switch_active=ks_active,
-            correlation_matrix=corr_matrix,
+        risk_state = self._build_portfolio_risk_state(
+            ref_utc=ref_utc,
+            ks_active=ks_active,
+            closes_4h_by_sym=closes_4h_by_sym,
+            as_of_ms=as_of_ms,
         )
+        corr_matrix = risk_state.correlation_matrix
+        unreal_dd_pct = risk_state.unrealized_drawdown_pct
         heat_snap = self.portfolio_coordinator.compute_heat_snapshot(risk_state)
         logger.debug(
             "CHALLENGER COORD STATE | open_heat={:.2f}R pending_heat={:.2f}R total={:.2f}R corr_pairs={} dd={:.2f}%",
@@ -1998,6 +2129,26 @@ class PaperTradingRunner:
                         rej_txt,
                     )
                     current_decisions[asset_name] = f"RİSK REDDİ ({rej_txt})"
+                    continue
+
+                coord_ok, coord_rej = self._check_swing_coordinator_parity(
+                    asset_name=asset_name,
+                    profile=profile,
+                    sig=sig,
+                    entry_px=lim_px,
+                    candle_open_ms=candle_open_ms,
+                    ref_utc=ref_utc,
+                    ks_active=ks_active,
+                    frames_by_asset=frames_by_asset,
+                )
+                if not coord_ok:
+                    logger.info(
+                        "{:<5} | {} limit aday? PortfolioCoordinator taraf?ndan reddedildi: {}",
+                        asset_name,
+                        sig.direction.value,
+                        coord_rej,
+                    )
+                    current_decisions[asset_name] = f"COORDINATOR REDD? ({coord_rej})"
                     continue
 
                 pending_order = self.paper_broker.place_pending_limit(

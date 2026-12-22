@@ -369,6 +369,8 @@ swing_symbol_isolation:
 uni_p2_paper_execution:
   enabled: true
   mean_rev_variant_id: "exp_c1_funding_shadow"
+  mean_rev_allowed_assets:
+    - "BTC"
   mean_rev_risk_pct: 0.75
   mean_rev_limit_expiry_bars_15m: 16
   require_limit_trade_through: true

@@ -971,6 +971,7 @@ class SignalEngine:
         prev_15m: pd.Series | None = None,
         external_veto_reasons: list[str] | None = None,
         last_signal_time_by_dir: dict[SignalDirection, datetime] | None = None,
+        funnel_tracker: SignalFunnelTracker | None = None,
     ) -> TradeSignal:
         """4 zaman diliminin kapanmış tek bir anlık fotoğrafı üzerinden sinyal üretir."""
         close_ms = int(row_15m["close_time_ms"])
@@ -985,6 +986,21 @@ class SignalEngine:
             row_15m=row_15m,
             allow_counter_trend=self.strategy_cfg.thresholds.allow_counter_trend,
         )
+        if funnel_tracker is not None:
+            self._record_funnel_shadow(
+                tracker=funnel_tracker,
+                asset=asset,
+                profile=profile,
+                mtf=mtf,
+                row_1d=row_1d,
+                row_4h=row_4h,
+                row_1h=row_1h,
+                row_15m=row_15m,
+                prev_15m=prev_15m,
+                generated_at_utc=generated_at_utc,
+                external_veto_reasons=external_veto_reasons,
+                last_signal_time_by_dir=last_signal_time_by_dir,
+            )
 
         # 1. Dış veto kontrolü
         if external_veto_reasons:
@@ -1366,6 +1382,127 @@ class SignalEngine:
             valid_until_utc=valid_until,
         )
 
+
+    def _record_funnel_shadow(
+        self,
+        *,
+        tracker: SignalFunnelTracker,
+        asset: str,
+        profile: AssetProfile,
+        mtf: MTFAlignment,
+        row_1d: pd.Series,
+        row_4h: pd.Series,
+        row_1h: pd.Series,
+        row_15m: pd.Series,
+        prev_15m: pd.Series | None,
+        generated_at_utc: datetime,
+        external_veto_reasons: list[str] | None,
+        last_signal_time_by_dir: dict[SignalDirection, datetime] | None,
+    ) -> None:
+        """Tum kapilari karar akisini etkilemeden golgede olcer (reached, vetoed, sole_blocker)."""
+        failed: list[str] = []
+        if external_veto_reasons:
+            failed.append("01_external_veto")
+
+        critical_values = [
+            row_15m.get("close"), row_15m.get("atr"), row_15m.get("rsi"),
+            row_15m.get("ema_20"), row_15m.get("ema_50"),
+            row_1h.get("close"), row_1h.get("atr"), row_1h.get("rsi"), row_1h.get("adx"),
+        ]
+        if any(pd.isna(v) or not np.isfinite(float(v)) for v in critical_values):
+            failed.append("02_warmup_nan")
+            tracker.record(failed)
+            return
+
+        if (
+            profile.asset_class == "commodity"
+            and self.strategy_cfg.levels.block_commodity_weekend_signals
+            and is_commodity_weekend_window(generated_at_utc)
+        ):
+            failed.append("03_commodity_weekend")
+
+        if (
+            mtf.setup_1h_regime == MarketRegime.HIGH_VOLATILITY.value
+            or mtf.entry_15m_regime == MarketRegime.HIGH_VOLATILITY.value
+        ):
+            failed.append("04_high_volatility")
+
+        if self.strategy_cfg.thresholds.require_1h_trend_regime and mtf.setup_1h_regime not in (
+            MarketRegime.TREND_UP.value, MarketRegime.TREND_DOWN.value
+        ):
+            failed.append("05a_1h_trend_regime")
+
+        if (
+            self.strategy_cfg.thresholds.require_4h_trend_regime
+            and not self.strategy_cfg.thresholds.allow_counter_trend
+            and mtf.macro_4h_regime not in (MarketRegime.TREND_UP.value, MarketRegime.TREND_DOWN.value)
+        ):
+            failed.append("05b_4h_trend_regime")
+
+        if mtf.allowed_direction == SignalDirection.NO_TRADE:
+            failed.append("06a_mtf_direction")
+            tracker.record(failed)
+            return
+
+        if (
+            self.strategy_cfg.thresholds.require_full_alignment
+            and not self.strategy_cfg.thresholds.allow_counter_trend
+            and mtf.alignment_level != "FULL_ALIGN"
+        ):
+            failed.append("06b_full_alignment")
+
+        candidate_dir = mtf.allowed_direction
+        lv = self.strategy_cfg.levels
+        close_15m_val = float(row_15m["close"])
+        ema20_15m_val = float(row_15m["ema_20"])
+        rsi_15m_val = float(row_15m["rsi"])
+        atr_1h_val = float(row_1h["atr"])
+        if atr_1h_val > 0.0:
+            if candidate_dir == SignalDirection.LONG:
+                if ((close_15m_val - ema20_15m_val) / atr_1h_val > lv.max_ema20_stretch_atr_1h) or (rsi_15m_val > lv.max_entry_rsi_long):
+                    failed.append("06c_no_chase")
+            else:
+                if ((ema20_15m_val - close_15m_val) / atr_1h_val > lv.max_ema20_stretch_atr_1h) or (rsi_15m_val < lv.min_entry_rsi_short):
+                    failed.append("06c_no_chase")
+
+        ema_mode = self.strategy_cfg.thresholds.macro_ema200_filter
+        ema_period = int(self.strategy_cfg.thresholds.macro_ema_period)
+        if ema_mode in ("4h", "1d") and not self.strategy_cfg.thresholds.allow_counter_trend:
+            macro_row = row_4h if ema_mode == "4h" else row_1d
+            m_close = macro_row.get("close", np.nan)
+            m_ema = macro_row.get(f"ema_{ema_period}", np.nan)
+            if pd.notna(m_close) and pd.notna(m_ema) and np.isfinite(float(m_close)) and np.isfinite(float(m_ema)):
+                if (candidate_dir == SignalDirection.LONG and float(m_close) < float(m_ema)) or (
+                    candidate_dir == SignalDirection.SHORT and float(m_close) > float(m_ema)
+                ):
+                    failed.append("06d_macro_ema200")
+
+        cooldown_mins = self.strategy_cfg.cooldown.same_direction_minutes
+        if cooldown_mins > 0 and last_signal_time_by_dir is not None and candidate_dir in last_signal_time_by_dir:
+            prev_ts = ensure_utc(last_signal_time_by_dir[candidate_dir])
+            if (generated_at_utc - prev_ts).total_seconds() / 60.0 < cooldown_mins:
+                failed.append("07_cooldown")
+
+        total_score, _, _ = compute_weighted_score(
+            direction=candidate_dir, profile=profile, mtf=mtf, weights=self.strategy_cfg.weights,
+            row_1h=row_1h, row_15m=row_15m, prev_15m=prev_15m,
+            scoring_mode=self.strategy_cfg.thresholds.scoring_mode,
+        )
+        eff_min = profile.min_score_override if profile.min_score_override is not None else self.strategy_cfg.thresholds.min_signal_score
+        if total_score < eff_min:
+            failed.append("08_min_score")
+
+        _, _, _, _, _, _, _, stop_dist_pct, _, _, _, _ = self._compute_trade_levels(
+            direction=candidate_dir, row_1h=row_1h, row_15m=row_15m, profile=profile,
+        )
+        opp_dist = row_1h.get("dist_to_resistance_pct", np.nan) if candidate_dir == SignalDirection.LONG else row_1h.get("dist_to_support_pct", np.nan)
+        min_clr = self.strategy_cfg.levels.min_sr_clearance_rr
+        if min_clr > 0.0 and pd.notna(opp_dist) and np.isfinite(float(opp_dist)) and stop_dist_pct > 0.0:
+            if (float(opp_dist) / stop_dist_pct) < min_clr:
+                failed.append("10_sr_clearance")
+
+        tracker.record(failed)
+
     def scan_historical(
         self,
         asset: str,
@@ -1424,3 +1561,43 @@ class SignalEngine:
                 last_signal_time[sig.direction] = sig.generated_at_utc
 
         return signals
+
+
+class SignalFunnelTracker:
+    """SignalEngine.evaluate_snapshot icin davranis degistirmeyen salt-okunur filtre hunisi sayaci."""
+
+    GATES: tuple[str, ...] = (
+        "01_external_veto",
+        "02_warmup_nan",
+        "03_commodity_weekend",
+        "04_high_volatility",
+        "05a_1h_trend_regime",
+        "05b_4h_trend_regime",
+        "06a_mtf_direction",
+        "06b_full_alignment",
+        "06c_no_chase",
+        "06d_macro_ema200",
+        "07_cooldown",
+        "08_min_score",
+        "10_sr_clearance",
+    )
+
+    def __init__(self) -> None:
+        self.total_bars: int = 0
+        self.passed_all: int = 0
+        self.reached: dict[str, int] = {g: 0 for g in self.GATES}
+        self.vetoed: dict[str, int] = {g: 0 for g in self.GATES}
+        self.sole_blocker: dict[str, int] = {g: 0 for g in self.GATES}
+
+    def record(self, failed_gates: list[str]) -> None:
+        self.total_bars += 1
+        failed_set = set(failed_gates)
+        for g in self.GATES:
+            self.reached[g] += 1
+            if g in failed_set:
+                self.vetoed[g] += 1
+                break
+        if not failed_gates:
+            self.passed_all += 1
+        elif len(failed_gates) == 1:
+            self.sole_blocker[failed_gates[0]] += 1
